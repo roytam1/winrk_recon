@@ -6,6 +6,7 @@
 #include <math.h>
 
 #include "fpwdec_tables.h"
+#include "fpwenc_tables.h"
 #include "fpwdec.h"
 
 typedef unsigned char u8;
@@ -180,6 +181,8 @@ typedef struct Mixer {
     struct Mixer *next; /* +60 */
 } Mixer;
 
+struct FPWEnc;
+
 typedef struct BitStat {
     i32 total;        /* +0 */
     i32 freq[512];    /* +4 */
@@ -236,6 +239,7 @@ typedef struct FPWCtx {
     u32 enc_pos;
     u32 enc_cap;
     int enc_err;
+    struct FPWEnc *enc;
 } FPWCtx;
 
 #define RAWB(c) ((u8 *)(void *)((c)->w))
@@ -314,8 +318,11 @@ static void mix_push(FPWCtx *c, Mixer *m, i32 val)
 {
     (void)c;
     if (!m) return;
-    if (m->count >= 0 && m->count < 128)
+    if (m->count >= 0 && m->count < 128) {
         m->inBuf[m->count++] = (i16)val;
+        if (m->count < 128)
+            m->inBuf[m->count] = 0;
+    }
 }
 
 static Mixer *mixer_new(FPWCtx *c, i32 arg2, i32 arg3, i32 arg4)
@@ -888,11 +895,14 @@ static i32 rc_e985(FPWCtx *c)
 {
     i32 v1;
     i32 v3, v8, v9, i;
-    i32 v12 = (i32)c->ar_high;
-    u32 v4 = c->ar_low;
-    u32 v10 = c->ar_code;
+    i32 v12;
+    u32 v4;
+    u32 v10;
     v1 = rc_decode_tree(c, c->p46512, (i32)V32(c, 48588));
     if (v1 <= 0) return 1;
+    v12 = (i32)c->ar_high;
+    v4 = c->ar_low;
+    v10 = c->ar_code;
     v3 = v1 - 1;
     v8 = v3;
     v9 = 0;
@@ -2732,6 +2742,7 @@ int fpw_decompress(const unsigned char *payload, unsigned int len,
             u32 want = outlen - done;
             u32 avail;
             i32 produced, start;
+            if (want > 0x10000u) want = 0x10000u;
             decode_ed21(c, want);
             if (c->err) goto done;
             produced = (i32)O32(c, 46316); /* produced count */
@@ -2764,8 +2775,59 @@ done:
 
 
 /* ------------------------------------------------------------------ */
-/* FPW encoder (methods 6..9, real LZ match tokens)                   */
+/* FPW encoder (methods 6..9, WinRK cost-based optimal parser)         */
 /* ------------------------------------------------------------------ */
+typedef struct FPWMatchEntry {
+    u32 c0;
+    u32 c1;
+    u32 pos;
+} FPWMatchEntry;
+
+typedef struct FPWDPNode {
+    i32 type;
+    u32 state;
+    u32 lit;
+    i32 len;
+    u32 age;
+    u32 offset;
+    i32 cost;
+    i32 next;
+    i32 slot;
+    u32 dcache[4];
+} FPWDPNode;
+
+typedef struct FPWOpt {
+    u32 pos;
+    u32 val;
+    u32 mode;
+} FPWOpt;
+
+typedef struct FPWEnc {
+    u32 mf_buf_len;
+    u32 mf_max_dist;
+    u32 mf_hash_size;
+    u32 mf_ring_len;
+    u32 *mf_hash[256];
+    FPWMatchEntry *mf_ring[256];
+    u32 mf_base[256];
+    u32 mf_next[256];
+
+    FPWDPNode *nodes;
+    u32 nodes_cap;
+    i32 low_cost[2048];
+    i32 high_cost[2048];
+    i32 len1_cost[2048];
+    i32 len2_cost[2048];
+    u32 match_age[2048];
+    i32 slot_cost[4];
+    i32 tok_cost[3];
+    u8 *snapshot;
+
+    FPWOpt *opts;
+    u32 opt_count;
+    u32 opt_cap;
+} FPWEnc;
+
 static int enc_reserve(FPWCtx *c, u32 need)
 {
     u32 cap;
@@ -2825,7 +2887,6 @@ static void enc_uniform_bit(FPWCtx *c, i32 bit)
     enc_renorm(c);
 }
 
-/* encode a bit tree with a probability table (inverse of sub_40E8A5) */
 static void enc_tree_mask(FPWCtx *c, u16 *tbl, u32 value, u32 mask)
 {
     u32 v13 = 1u;
@@ -2844,7 +2905,6 @@ static void enc_tree_mask(FPWCtx *c, u16 *tbl, u32 value, u32 mask)
     }
 }
 
-/* encode token type through the sub_40EA8A tree */
 static void enc_rc_symbol(FPWCtx *c, i32 sym)
 {
     u16 *v4 = c->p46504 + 4 * ((i32)O32(c, 48604) & 3);
@@ -2901,7 +2961,6 @@ static void enc_rc_symbol(FPWCtx *c, i32 sym)
     }
 }
 
-/* encode the type1 offset index (inverse of sub_40E985) */
 static int enc_index_e985(FPWCtx *c, i32 index)
 {
     i32 tree_code = 0;
@@ -2938,107 +2997,928 @@ static int enc_index_e985(FPWCtx *c, i32 index)
     return 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* match finder (WinRK style: context history lists + distance cache) */
-/* ------------------------------------------------------------------ */
-typedef struct FPWMatch {
-    i32 type;       /* 1 = context-list offset, 2 = cached repeat offset */
-    u32 src;        /* absolute source position */
-    i32 len;
-    i32 slot;       /* distance-cache slot for type 2 */
-    i32 age;        /* context history index for type 1 */
-} FPWMatch;
-
-static i32 match_length_in(const u8 *in, u32 inlen, u32 wp, u32 src,
-                           i32 maxlen)
+static i32 enc_log2_11(i32 a1)
 {
-    u32 dist = wp - src;
-    i32 len = 0;
-    if (dist == 0) return 0;
-    while (len < maxlen && wp + (u32)len < inlen) {
-        u8 expected;
-        if ((u32)len < dist)
-            expected = in[src + (u32)len];
-        else
-            expected = in[wp + (u32)len - dist];
-        if (in[wp + (u32)len] != expected)
-            break;
-        len++;
+    i32 i = 0;
+    while (a1 >= 512) {
+        a1 >>= 2;
+        i += 4096;
     }
-    return len;
+    return i + (i32)g_fpw_word_68B910[a1];
 }
 
-static void find_match(FPWCtx *c, const u8 *in, u32 inlen, u32 wp,
-                       u32 v59, FPWMatch *best)
+static i32 enc_cost_tree(FPWCtx *c, const u16 *tbl, u32 mask, u32 value)
 {
-    i32 base = (i32)O32(c, 48596);
-    i32 maxlen;
-    i32 bestlen = 0;
-    u32 hs = O32(c, 46304);
-    u32 H = O32(c, 46496);
-    u32 total = c->P2[v59];
-    u32 count = total - c->P3[v59];
-    i32 maxAge;
-    i32 age;
-    i32 s;
+    i32 result = 0;
+    u32 idx = 1u;
+    while (mask > 0) {
+        u32 prob = (u32)tbl[idx];
+        if ((value & mask) != 0) {
+            result += c->enc->high_cost[prob];
+            idx = 2u * idx + 1u;
+        } else {
+            result += c->enc->low_cost[prob];
+            idx = 2u * idx;
+        }
+        mask >>= 1;
+    }
+    return result;
+}
 
-    best->type = 0;
-    best->src = 0;
-    best->len = 0;
-    best->slot = 0;
-    best->age = 0;
-    if (inlen - wp < (u32)base) return;
-    maxlen = base + 1023;
-    if ((u32)maxlen > inlen - wp) maxlen = (i32)(inlen - wp);
-    if (maxlen > 1 && (u32)maxlen == inlen - wp)
-        maxlen -= 1; /* leave one lookahead byte, as WinRK's parser does */
+static i32 enc_cost_token(FPWCtx *c, i32 sym)
+{
+    u16 *p = c->p46504;
+    i32 v13;
+    if (sym == 0)
+        return enc_log2_11((i32)p[0] + (i32)p[1]) - enc_log2_11((i32)p[0]);
+    v13 = enc_log2_11((i32)p[0] + (i32)p[1]) - enc_log2_11((i32)p[1]);
+    if (sym == 1)
+        return v13 + enc_log2_11((i32)p[2] + (i32)p[3])
+                   - enc_log2_11((i32)p[2]);
+    return v13 + enc_log2_11((i32)p[2] + (i32)p[3])
+               - enc_log2_11((i32)p[3]);
+}
 
-    maxAge = (total < H) ? (i32)total : (i32)H;
-    for (age = 1; age <= maxAge; age++) {
-        i32 slot = (i32)count - age;
-        u32 src;
-        if (slot < 0) slot += (i32)H;
-        src = c->P1[v59][slot];
-        if (src >= wp) continue;
-        if (wp - src >= hs) continue;
-        if (in[src] != in[wp]) continue;
-        {
-            i32 len = match_length_in(in, inlen, wp, src, maxlen);
-            if (len >= base && len > bestlen) {
-                bestlen = len;
-                best->type = 1;
-                best->src = src;
-                best->len = len;
-                best->age = age;
+static i32 enc_cost_index(FPWCtx *c, i32 index)
+{
+    i32 v3 = index - 1;
+    i32 k;
+    if (v3 == 0)
+        return enc_cost_tree(c, c->p46512, (u32)V32(c, 48588), 0);
+    for (k = 0; k < 255; k++) {
+        i32 base = (i32)V32(c, 47560 + 4 * k);
+        i32 width = (i32)V32(c, 46536 + 4 * k);
+        u32 span;
+        if (width < 0 || width > 30) break;
+        span = 1u << width;
+        if (v3 >= base && (u32)v3 < (u32)base + span)
+            return (width << 11)
+                 + enc_cost_tree(c, c->p46512, (u32)V32(c, 48588),
+                                 (u32)(k + 1));
+        if (base > v3) break;
+    }
+    return 0;
+}
+
+static void enc_cost_update_model(FPWCtx *c, ModelA *m, i32 bit,
+                                  i32 prevctx, i32 bitpos)
+{
+    if ((prevctx & 8) != 0)
+        m->f4 = bit | (2 * prevctx);
+    if (bitpos == 3) {
+        u8 b4 = (u8)m->f4;
+        u8 b536 = (u8)m->f536;
+        u8 b540 = (u8)m->f540;
+        i32 n536 = m->f536 ^ rng_pair(c, 0, b4, b536);
+        i32 n540 = m->f540 ^ rng_pair(c, 1, b4, b540);
+        model_set_cache(c, m, n536, n540);
+    }
+}
+
+static void enc_cost_update_bit(FPWCtx *c, i32 bit)
+{
+    i32 prevctx = (i32)V32(c, 32780);
+    i32 bitpos = (i32)V32(c, 32776);
+    i32 cnt, i;
+    Mixer *m;
+    if (c->mixer) {
+        c->mixer->count = 0;
+        for (m = c->mixer->next; m; m = m->next)
+            m->count = 0;
+    }
+    if (!V8(c, 32844)) {
+        cnt = (i32)V32(c, 32796);
+        for (i = 0; i < cnt; i++)
+            if (c->ctx_models[i])
+                enc_cost_update_model(c, c->ctx_models[i], bit, prevctx, bitpos);
+    }
+    if ((i32)V32(c, 32772) < 3) {
+        if (!V8(c, 46400)) {
+            cnt = (i32)V32(c, 32976);
+            for (i = 0; i < cnt; i++)
+                if (c->m32980[i])
+                    enc_cost_update_model(c, c->m32980[i], bit, prevctx, bitpos);
+        }
+        cnt = (i32)V32(c, 33012);
+        for (i = 0; i < cnt; i++)
+            if (c->m33016[i])
+                enc_cost_update_model(c, c->m33016[i], bit, prevctx, bitpos);
+        cnt = (i32)V32(c, 33048) - 1;
+        if (V8(c, 46400)) cnt = (i32)V32(c, 33048);
+        for (i = 0; i < cnt; i++)
+            if (c->m33052[i])
+                enc_cost_update_model(c, c->m33052[i], bit, prevctx, bitpos);
+    }
+    {
+        i32 v25 = (i32)V32(c, 32784);
+        WV32(c, 32780, (u32)(bit | (2 * prevctx)));
+        WV16(c, 32800, (u16)(bit | (2 * (i32)V16(c, 32800))));
+        WV32(c, 32776, (u32)(bitpos + 1));
+        WV32(c, 32784, (u32)(bit | (2 * v25)));
+        if ((i32)V32(c, 32776) == 4)
+            WV32(c, 32780, 1);
+    }
+}
+
+static i32 enc_cost_literal(FPWCtx *c, i32 byte, u32 pos)
+{
+    i32 total = 0;
+    i32 bit;
+    pred_d1ee(c, pos);
+    for (bit = 7; bit >= 0; bit--) {
+        i32 p = pred_dc74(c, pos);
+        i32 b = (byte >> bit) & 1;
+        if (b)
+            total += c->enc->high_cost[p];
+        else
+            total += c->enc->low_cost[p];
+        enc_cost_update_bit(c, b);
+    }
+    return total;
+}
+
+/* ------------------------------------------------------------------ */
+/* ROLZ match finder (WinRK sub_58D840 / sub_58DB20)                  */
+/* ------------------------------------------------------------------ */
+static void enc_mf_free(FPWEnc *e)
+{
+    int i;
+    if (!e) return;
+    for (i = 0; i < 256; i++) {
+        if (e->mf_hash[i]) free(e->mf_hash[i]);
+        if (e->mf_ring[i]) free(e->mf_ring[i]);
+    }
+}
+
+static int enc_mf_init(FPWEnc *e, FPWCtx *c)
+{
+    int i;
+    u32 hs = V32(c, 46300);
+    e->mf_buf_len = hs;
+    e->mf_max_dist = 0x10000u;
+    e->mf_hash_size = 0x4000u;
+    e->mf_ring_len = V32(c, 46492);
+    if (e->mf_ring_len == 0) e->mf_ring_len = 1;
+    for (i = 0; i < 256; i++) {
+        e->mf_hash[i] = (u32 *)calloc((size_t)e->mf_hash_size, sizeof(u32));
+        e->mf_ring[i] = (FPWMatchEntry *)calloc((size_t)e->mf_ring_len,
+                                                sizeof(FPWMatchEntry));
+        if (!e->mf_hash[i] || !e->mf_ring[i]) return 0;
+        e->mf_base[i] = 0;
+        e->mf_next[i] = 1;
+    }
+    return 1;
+}
+
+/* actual compare (needs history buffer pointer) */
+static i32 enc_mf_compare_buf(const u8 *buf, u32 hs, u32 p1, u32 p2,
+                              u32 start, u32 maxlen, u32 *outlen)
+{
+    u32 i = start;
+    i32 diff;
+    for (;;) {
+        u32 i1 = p1 + i;
+        u32 i2 = p2 + i;
+        if (i1 >= hs) i1 -= hs;
+        if (i2 >= hs) i2 -= hs;
+        diff = (i32)buf[i1] - (i32)buf[i2];
+        if (diff != 0) break;
+        if (i >= maxlen) break;
+        i++;
+    }
+    *outlen = i;
+    return diff;
+}
+
+static i32 enc_mf_compare_pos(FPWEnc *e, const u8 *buf, u32 ring_base,
+                              u32 pos1, u32 pos2, u32 maxlen)
+{
+    u32 hs = e->mf_buf_len;
+    i32 v5 = (i32)(pos1 - ring_base);
+    i32 v6 = (i32)(pos2 - ring_base);
+    u32 len;
+    if (v5 < 0) v5 += (i32)hs;
+    if (v6 < 0) v6 += (i32)hs;
+    if ((u32)v5 >= hs) v5 -= (i32)hs;
+    if ((u32)v6 >= hs) v6 -= (i32)hs;
+    enc_mf_compare_buf(buf, hs, (u32)v5, (u32)v6, 0, maxlen, &len);
+    return (i32)len;
+}
+
+static u32 enc_mf_find(FPWEnc *e, const u8 *buf, u32 ring_base,
+                       u32 ctx, u32 cur_pos, u32 maxlen, u32 *out)
+{
+    u32 hs = e->mf_buf_len;
+    u32 v6, v53;
+    u32 b0, b1, b2, hash;
+    u32 *hash_tbl;
+    FPWMatchEntry *ring;
+    FPWMatchEntry *ecur;
+    FPWMatchEntry *ecand;
+    u32 *p43, *p44;
+    u32 v20, v22, v23, v24, v51, v52;
+    u32 v27, v28, v30, v32, v33, v34, v35, v36, v37, v38;
+    u32 v41, v42, v45, v46, v47, v49, v50;
+    u32 len, diff;
+    u32 rl;
+    u32 i0, i1, i2;
+
+    v6 = ring_base;
+    if (cur_pos >= hs + ring_base) {
+        ring_base += hs;
+        v6 = hs + v6;
+    }
+    v53 = cur_pos - v6;
+    i0 = v53;
+    i1 = i0 + 1u; if (i1 >= hs) i1 -= hs;
+    i2 = i1 + 1u; if (i2 >= hs) i2 -= hs;
+    b0 = buf[i0]; b1 = buf[i1]; b2 = buf[i2];
+    hash = (e->mf_hash_size - 1u)
+         & (g_fpw_dword_6875E0[b0]
+            ^ ((g_fpw_dword_6875E0[b1]
+                ^ (g_fpw_dword_6875E0[b2] >> 6)) >> 7));
+    hash_tbl = e->mf_hash[ctx];
+    ring = e->mf_ring[ctx];
+    rl = e->mf_ring_len;
+    v20 = hash_tbl[hash];
+    v22 = e->mf_base[ctx];
+    v23 = e->mf_next[ctx];
+    hash_tbl[hash] = v23;
+    v52 = v22;
+    v51 = v23;
+    v24 = v23 - v22;
+    ecur = &ring[v24];
+    ecur->pos = cur_pos;
+    e->mf_next[ctx]++;
+    if (e->mf_next[ctx] == v52 + rl)
+        e->mf_base[ctx] += rl;
+    p43 = &ecur->c0;
+    p44 = &ecur->c1;
+    if (!v20 || v20 + rl <= v23) {
+        ecur->c0 = 0;
+        ecur->c1 = 0;
+        return 0;
+    }
+    v28 = v20;
+    v41 = v20;
+    v27 = 0;
+    v42 = 0;
+    v45 = 0;
+    v46 = 0;
+    v50 = 256;
+    for (;;) {
+        if (!v28) goto mf_fail;
+        if (v28 + rl <= v23) goto mf_fail;
+        v30 = v28 - v52;
+        if (v28 < v52) v30 += rl;
+        v32 = v30;
+        ecand = &ring[v32];
+        v33 = ecand->pos;
+        v34 = hs - e->mf_max_dist;
+        if (v33 + v34 < cur_pos) goto mf_fail;
+        v35 = v33 - ring_base;
+        if ((i32)v35 < 0) v35 += hs;
+        v36 = enc_mf_compare_buf(buf, hs, v35, v53, v42, maxlen, &v47);
+        len = v47;
+        diff = (u32)v36;
+        v49 = diff;
+        if (v47 > 0x100u) {
+            len = --v47;
+            v49 = 0;
+        }
+        v37 = len;
+        if (v37 > v27) {
+            if (out) {
+                v38 = v51 - v41;
+                v27++;
+                if (v27 < v37) {
+                    u32 j;
+                    for (j = v27; j < v37; j++)
+                        out[j] = v38;
+                    v27 = v37;
+                }
+                out[v27] = v38;
+            } else {
+                v27 = v37;
             }
         }
-    }
-    for (s = 0; s < 4; s++) {
-        u32 dist = O32(c, 46524 + 4u * (u32)s);
-        u32 src;
-        if (dist == 0 || dist >= hs || dist > wp) continue;
-        src = wp - dist;
-        if (in[src] != in[wp]) continue;
-        {
-            i32 len = match_length_in(in, inlen, wp, src, maxlen);
-            if (len >= base && (len > bestlen || (len == bestlen && best->type == 1))) {
-                bestlen = len;
-                best->type = 2;
-                best->src = src;
-                best->len = len;
-                best->slot = s;
+        if (!v49) {
+            *p44 = ecand->c1;
+            *p43 = ecand->c0;
+            return v27;
+        }
+        if ((i32)v49 < 0) {
+            *p43 = v41;
+            p43 = &ecand->c1;
+            v41 = *p43;
+            if (v37 <= v46) goto mf_next;
+            v46 = v37;
+            if (v37 >= v45) {
+                v42 = v45;
+                goto mf_next;
+            }
+            v42 = v37;
+            goto mf_next;
+        } else {
+            *p44 = v41;
+            p44 = &ecand->c0;
+            v41 = *p44;
+            if (v37 > v45) {
+                v45 = v37;
+                v42 = v46;
+                if (v46 >= v37) {
+                    v42 = v37;
+                    goto mf_next;
+                }
             }
         }
+mf_next:
+        if (--v50 == 0) goto mf_fail;
+        v28 = v41;
     }
+mf_fail:
+    *p43 = 0;
+    *p44 = 0;
+    return v27;
+}
+
+static u32 enc_mf_get_pos(FPWEnc *e, u32 ctx, u32 age)
+{
+    i32 v3 = (i32)e->mf_next[ctx] - (i32)e->mf_base[ctx]
+           - (i32)age - 1;
+    u32 rl = e->mf_ring_len;
+    if (v3 < 0) v3 += (i32)rl;
+    if ((u32)v3 >= rl) v3 %= (i32)rl;
+    return e->mf_ring[ctx][v3].pos;
+}
+
+/* ------------------------------------------------------------------ */
+/* encoder model helpers                                              */
+/* ------------------------------------------------------------------ */
+static void enc_literal_token(FPWCtx *c, u8 ch, u32 pos)
+{
+    i32 j;
+    pred_d1ee(c, pos);
+    for (j = 7; ; j--) {
+        u32 prob = (u32)pred_dc74(c, pos);
+        i32 b = (i32)((ch >> j) & 1u);
+        enc_split_bit(c, prob, b);
+        pred_e1be(c, b);
+        if (j == 0) break;
+    }
+}
+
+static void enc_match_predictor_update(FPWCtx *c, u8 v50, u32 pos)
+{
+    i32 v51 = (i32)O32(c, 46412);
+    i32 v52;
+    i32 v53;
+    if (v51 >= 2) {
+        if (v51 == 2)
+            v52 = pred_c3b3(c, pos);
+        else
+            v52 = pred_c673(c, pos);
+    } else {
+        v52 = pred_be80(c, pos);
+    }
+    v53 = (v51 < 2);
+    O32(c, 46472) = (u32)v52;
+    if (!v53) {
+        u16 idx = (u16)(O16(c, 46312) + O16(c, 46492));
+        i32 d;
+        d = (i32)v50 - (i32)O16(c, 46460);
+        c->p46444[idx] = (u16)(d * d);
+        d = (i32)v50 - (i32)O16(c, 46464);
+        c->p46448[idx] = (u16)(d * d);
+        if (v51 >= 3) {
+            d = (i32)v50 - (i32)O16(c, 46468);
+            c->p46452[idx] = (u16)(d * d);
+        }
+    }
+    {
+        u32 idx = O32(c, 46476);
+        c->p46480[idx] += (i32)v50 - (i32)O32(c, 46472);
+        c->p46484[idx]++;
+        if (c->p46484[idx] > 0x10000) {
+            c->p46484[idx] >>= 1;
+            c->p46480[idx] >>= 1;
+        }
+    }
+}
+
+static void enc_emit_option(FPWCtx *c, u32 value, u32 mode)
+{
+    u32 v = value;
+    u32 v13 = 256u;
+    u32 v15 = 8u;
+    u32 i;
+    u32 emode = (mode == 0u || mode == 4u) ? 4u : mode;
+    if (v > 32760u) {
+        v >>= 1;
+        if (v > 32760u) v = 32760u;
+    }
+    O32(c, 46408) = v;
+    O32(c, 46412) = emode;
+    if (v >= 256u) {
+        do {
+            v15++;
+            v13 = (v13 << 1) | (v13 >> 31);
+        } while (v13 <= v);
+        if (v15 > 16u) v15 = 16u;
+    }
+    enc_uniform_bit(c, (i32)((v15 - 8u) & 4u));
+    enc_uniform_bit(c, (i32)((v15 - 8u) & 2u));
+    enc_uniform_bit(c, (i32)((v15 - 8u) & 1u));
+    for (i = 1u << (v15 - 1u); i > 0u; i >>= 1)
+        enc_uniform_bit(c, (v & i) ? 1 : 0);
+    if (emode == 4u) mode = 0u; else mode = emode;
+    enc_uniform_bit(c, (i32)((mode >> 1) & 1u));
+    enc_uniform_bit(c, (i32)(mode & 1u));
+}
+
+static void enc_emit_match_bytes(FPWCtx *c, i32 len, u32 hs)
+{
+    i32 k;
+    for (k = 0; k < len; k++) {
+        u32 v115 = O32(c, 46312);
+        u32 v116 = (u32)hist_byte(c, (i32)(v115 - O32(c, 46320)));
+        u32 cbase;
+        if (O8(c, 46404))
+            enc_match_predictor_update(c, (u8)v116, v115);
+        O32(c, 46312) = v115 + 1u;
+        cbase = O32(c, 46320);
+        if (O32(c, 46312) >= cbase + hs)
+            sub_e799(c);
+        ctx_update(c, (i32)v116, O32(c, 46312));
+    }
+}
+
+static void enc_run_parser(FPWCtx *c, u32 margin)
+{
+    FPWEnc *e = c->enc;
+    u32 A, B, C, hs, minlen, maxlen, maxopt, startA;
+    i32 v9, v187, v177, v188;
+    i32 v150, v192, v141, v190, v142, v105, v100, v104, v102, v103;
+    u32 v149, v154, v155, v156, v159, v160, v161, v162, v167;
+    u32 v169, v172, v176, v179, v182, v184;
+    u32 v186, v189, v191;
+    u32 v45, v50, v52, v53, v58, v63, v68, v70, v71, v73;
+    u32 v77, v78, v149a;
+    FPWDPNode *cur, *dst;
+    i32 i, s;
+    int snap_taken;
+    u8 *hist;
+
+    A = O32(c, 46312);
+    B = O32(c, 46316);
+    C = O32(c, 46320);
+    hs = V32(c, 46300);
+    hist = c->hist;
+    minlen = (u32)O32(c, 48596);
+    maxlen = (u32)O32(c, 48600);
+    maxopt = 256u;
+    if (maxopt < minlen + 4u) maxopt = minlen + 4u;
+    startA = A;
+    v177 = (i32)minlen;
+    v188 = (i32)minlen;
+    for (s = 0; s < 4; s++)
+        e->slot_cost[s] = enc_cost_tree(c, c->p46516, 2u, (u32)s);
+    if (margin + A >= B)
+        return;
+    for (;;) {
+        A = O32(c, 46312);
+        B = O32(c, 46316);
+        C = O32(c, 46320);
+        v9 = (i32)(B - A - margin);
+        v187 = v9;
+        if (margin != 0 && v9 < 0x1000)
+            return;
+        if (v9 > 0x1000) {
+            v9 = 4096;
+            v187 = 4096;
+        }
+        if (A < 0x2000u && v9 > 0x800) {
+            v9 = 2048;
+            v187 = 2048;
+        }
+        while (e->opt_count > 0) {
+            FPWOpt *op = &e->opts[0];
+            if (O32(c, 46312) < op->pos)
+                break;
+            enc_rc_symbol(c, 4);
+            enc_emit_option(c, op->val, op->mode);
+            if (e->opt_count > 1) {
+                memmove(&e->opts[0], &e->opts[1],
+                        (size_t)(e->opt_count - 1u) * sizeof(FPWOpt));
+            }
+            e->opt_count--;
+            O8(c, 46404) = (u8)(O32(c, 46408) > 0);
+        }
+        if ((u32)(O32(c, 46312) - startA) > 0x80u) {
+            for (s = 0; s < 4; s++)
+                e->slot_cost[s] = enc_cost_tree(c, c->p46516, 2u, (u32)s);
+            v177 = (i32)minlen;
+            v188 = (i32)minlen;
+        }
+        memset(&e->nodes[0], 0, sizeof(FPWDPNode) * 2u);
+        e->nodes[0].dcache[0] = O32(c, 46524);
+        e->nodes[0].dcache[1] = O32(c, 46528);
+        e->nodes[0].dcache[2] = O32(c, 46532);
+        e->nodes[0].dcache[3] = O32(c, 46536);
+        e->nodes[0].state = O32(c, 48604);
+        e->nodes[1].cost = 0x7FFFFFFF;
+        e->tok_cost[0] = enc_cost_token(c, 0);
+        e->tok_cost[1] = enc_cost_token(c, 1);
+        e->tok_cost[2] = enc_cost_token(c, 2);
+        v150 = 1;
+        v192 = 0;
+        v141 = 0;
+        snap_taken = 0;
+        if (v9 == 0)
+            goto label180;
+        for (;;) {
+            if (v141 >= v150)
+                goto label180;
+            cur = &e->nodes[v141];
+            v191 = (u32)cur->cost;
+            v169 = (u32)v141 + O32(c, 46312);
+            v45 = v169;
+            v182 = cur->state;
+            v176 = (u32)sub_e519(c, v45);
+            v159 = 0;
+            for (v159 = 0; v159 < 4; v159++) {
+                u32 v49 = cur->dcache[v159];
+                if (!v49 || v49 >= hs - 0x10000u)
+                    continue;
+                v50 = (u32)enc_mf_compare_pos(e, hist, O32(c, 46320),
+                                              v45, v45 - v49, maxlen);
+                if (v50 > B - v45)
+                    v50 = B - v45;
+                if ((i32)v50 < (i32)minlen)
+                    continue;
+                if ((i32)v50 > (i32)maxopt && (i32)(v50 + (u32)v141) > v150) {
+                    v150 = (i32)(v50 + (u32)v141);
+                    dst = &e->nodes[v150];
+                    dst->type = 2;
+                    dst->len = (i32)v50;
+                    dst->state = (2u | (4u * v182)) & 0xFu;
+                    dst->dcache[0] = cur->dcache[0];
+                    dst->dcache[1] = cur->dcache[1];
+                    dst->dcache[2] = cur->dcache[2];
+                    dst->dcache[3] = cur->dcache[3];
+                    if (v159 > 0) {
+                        u32 tmp = dst->dcache[v159];
+                        for (s = (i32)v159; s > 0; s--)
+                            dst->dcache[s] = dst->dcache[s - 1];
+                        dst->dcache[0] = tmp;
+                    }
+                    dst->slot = (i32)v159;
+                    v141++;
+                    goto label180;
+                }
+                if (minlen > 2u) {
+                    for (i = 2; i < (i32)minlen; i++) {
+                        if ((u32)i + (u32)v141 > (u32)v150)
+                            e->nodes[v141 + i].cost = 0x7FFFFFFF;
+                    }
+                }
+                v179 = v191 + (u32)e->tok_cost[2] + (u32)e->slot_cost[v159];
+                v52 = minlen;
+                v155 = minlen;
+                if ((i32)v52 <= (i32)v50) {
+                    v53 = (u32)v141 + v52;
+                    v189 = v53;
+                    for (;;) {
+                        dst = &e->nodes[v53];
+                        if ((i32)v53 > v150 || (i32)v179 <= dst->cost) {
+                            if ((i32)v188 <= (i32)v52) {
+                                i32 v147 = v188 - (i32)minlen;
+                                do {
+                                    i32 cst = enc_cost_tree(c, c->p46500, 512u,
+                                                            (u32)v147);
+                                    v147++;
+                                    e->len2_cost[v188] = cst;
+                                    v52 = v155;
+                                    v188++;
+                                } while (v188 <= (i32)v155);
+                            }
+                            v58 = (u32)(v179 + (u32)e->len1_cost[v52]);
+                            if ((i32)v53 > v150) {
+                                v150 = (i32)v53;
+                                dst->type = 2;
+                                dst->len = (i32)v52;
+                                dst->cost = (i32)v58;
+                                dst->state = (2u | (4u * v182)) & 0xFu;
+                                dst->dcache[0] = cur->dcache[0];
+                                dst->dcache[1] = cur->dcache[1];
+                                dst->dcache[2] = cur->dcache[2];
+                                dst->dcache[3] = cur->dcache[3];
+                                if (v159 > 0) {
+                                    u32 tmp = dst->dcache[v159];
+                                    for (s = (i32)v159; s > 0; s--)
+                                        dst->dcache[s] = dst->dcache[s - 1];
+                                    dst->dcache[0] = tmp;
+                                }
+                                dst->slot = (i32)v159;
+                            } else if ((i32)v58 < dst->cost) {
+                                dst->type = 2;
+                                dst->len = (i32)v52;
+                                dst->cost = (i32)v58;
+                                dst->state = (2u | (4u * v182)) & 0xFu;
+                                dst->dcache[0] = cur->dcache[0];
+                                dst->dcache[1] = cur->dcache[1];
+                                dst->dcache[2] = cur->dcache[2];
+                                dst->dcache[3] = cur->dcache[3];
+                                if (v159 > 0) {
+                                    u32 tmp = dst->dcache[v159];
+                                    for (s = (i32)v159; s > 0; s--)
+                                        dst->dcache[s] = dst->dcache[s - 1];
+                                    dst->dcache[0] = tmp;
+                                }
+                                dst->slot = (i32)v159;
+                            }
+                        }
+                        v52++;
+                        v53 = v189 + 1u;
+                        v155 = v52;
+                        v189 = v53;
+                        if ((i32)v52 > (i32)v50)
+                            break;
+                    }
+                }
+            }
+            v160 = 0;
+            if (B > v45 + minlen) {
+                v160 = enc_mf_find(e, hist, C, v176, v45, maxlen,
+                                   e->match_age);
+            }
+            if ((i32)v160 >= (i32)minlen) {
+                if (v141 != 0) {
+                    if (v141 == 1) {
+                        memcpy(e->snapshot, RAWB(c), 48640);
+                        snap_taken = 1;
+                    }
+                    ctx_update(c, v192, v169 - 1u);
+                }
+            } else {
+                if (v141 != 0) {
+                    if (v141 == 1) {
+                        memcpy(e->snapshot, RAWB(c), 48640);
+                        snap_taken = 1;
+                    }
+                    ctx_update(c, v192, v169 - 1u);
+                } else if (v150 == 1) {
+                    dst = &e->nodes[1];
+                    dst->type = 0;
+                    dst->lit = (u32)hist_byte(c, (i32)(v45 - C));
+                    v141 = 1;
+                    goto label180;
+                }
+            }
+            v192 = (i32)hist_byte(c, (i32)(v45 - C));
+            v63 = (u32)((i32)v191 + e->tok_cost[0]
+                        + enc_cost_literal(c, v192, v45));
+            v190 = v141 + 1;
+            if (v190 > v150)
+                v150 = v190;
+            dst = &e->nodes[v190];
+            if ((i32)v63 < dst->cost) {
+                dst->type = 0;
+                dst->lit = (u32)v192;
+                dst->cost = (i32)v63;
+                dst->state = (0u | (4u * v182)) & 0xFu;
+                dst->dcache[0] = cur->dcache[0];
+                dst->dcache[1] = cur->dcache[1];
+                dst->dcache[2] = cur->dcache[2];
+                dst->dcache[3] = cur->dcache[3];
+            }
+            if ((i32)v160 >= (i32)minlen) {
+                v68 = v160;
+                if ((i32)v160 > (i32)(B - v169)) {
+                    v68 = B - v169;
+                    v160 = v68;
+                }
+                if ((i32)v68 > (i32)maxopt
+                    && (i32)(v68 + (u32)v141) > v150) {
+                    v150 = (i32)(v68 + (u32)v141);
+                    dst = &e->nodes[v150];
+                    dst->type = 1;
+                    dst->len = (i32)v68;
+                    dst->state = (1u | (4u * v182)) & 0xFu;
+                    dst->dcache[0] = cur->dcache[0];
+                    dst->dcache[1] = cur->dcache[1];
+                    dst->dcache[2] = cur->dcache[2];
+                    dst->dcache[3] = cur->dcache[3];
+                    v149 = e->match_age[v68];
+                    dst->age = v149;
+                    dst->offset = v169 - enc_mf_get_pos(e, v176, v149);
+                    dst->dcache[3] = dst->dcache[2];
+                    dst->dcache[2] = dst->dcache[1];
+                    dst->dcache[1] = dst->dcache[0];
+                    dst->dcache[0] = dst->offset;
+                    v141++;
+                    goto label180;
+                }
+                if (minlen > 2u) {
+                    for (i = 2; i < (i32)minlen; i++) {
+                        if ((u32)i + (u32)v141 > (u32)v150)
+                            e->nodes[v141 + i].cost = 0x7FFFFFFF;
+                    }
+                }
+                v167 = 0;
+                v186 = 0;
+                v70 = minlen;
+                v156 = minlen;
+                if ((i32)v70 <= (i32)v68) {
+                    v71 = minlen;
+                    for (;;) {
+                        v184 = v71 + (u32)v141;
+                        v149a = e->match_age[v71];
+                        if ((i32)v149a >= (i32)V32(c, 46492)) {
+                            v149a = 0;
+                        }
+                        v73 = (u32)((i32)v191 + e->tok_cost[1]);
+                        v161 = v73;
+                        if ((i32)v177 <= (i32)v71) {
+                            v172 = (u32)(v177 - (i32)minlen);
+                            do {
+                                v154 = (u32)enc_cost_tree(c, c->p46496, 512u,
+                                                          v172);
+                                v172++;
+                                e->len1_cost[v177] = (i32)v154;
+                                v71 = v156;
+                                v177++;
+                            } while ((i32)v177 <= (i32)v156);
+                            v73 = v161;
+                        }
+                        v77 = (u32)(e->len1_cost[v71] + (i32)v73);
+                        v162 = v77;
+                        if ((i32)v184 <= v150
+                            && (i32)v77 > e->nodes[v184].cost)
+                            goto label171;
+                        if (v149a != v167) {
+                            v186 = (u32)enc_cost_index(c, (i32)v149a);
+                            v167 = v149a;
+                            v77 = v162;
+                        }
+                        v78 = v186 + v77;
+                        if ((i32)v184 > v150) {
+                            v150 = (i32)v184;
+                            goto label170;
+                        }
+                        if ((i32)v78 < e->nodes[v184].cost) {
+label170:
+                            dst = &e->nodes[v184];
+                            dst->type = 1;
+                            dst->len = (i32)v156;
+                            dst->cost = (i32)v78;
+                            dst->state = (1u | (4u * v182)) & 0xFu;
+                            dst->dcache[0] = cur->dcache[0];
+                            dst->dcache[1] = cur->dcache[1];
+                            dst->dcache[2] = cur->dcache[2];
+                            dst->dcache[3] = cur->dcache[3];
+                            dst->age = v149a;
+                            dst->offset = v169
+                                        - enc_mf_get_pos(e, v176, v149a);
+                            dst->dcache[3] = dst->dcache[2];
+                            dst->dcache[2] = dst->dcache[1];
+                            dst->dcache[1] = dst->dcache[0];
+                            dst->dcache[0] = dst->offset;
+                        }
+label171:
+                        v71 = v156 + 1u;
+                        v156++;
+                        if ((i32)v156 > (i32)v160)
+                            goto label172;
+                    }
+                }
+            }
+label172:
+            v141++;
+            if (v190 >= v187)
+                goto label180;
+        }
+label180:
+        if (snap_taken)
+            memcpy(RAWB(c), e->snapshot, 48640);
+        WV16(c, 32800, (u16)((u32)V8(c, 33824)
+                              | ((u32)V8(c, 33825) << 8)));
+        WV32(c, 32780, 1);
+        WV32(c, 32784, 1);
+        WV32(c, 32776, 0);
+        for (i = v141; i < v150; i++) {
+            u32 v138 = O32(c, 46316) + (u32)i;
+            u32 v99 = (u32)sub_e519(c, v138);
+            (void)enc_mf_find(e, hist, C, v99, v138, maxlen, (u32 *)0);
+        }
+        v100 = v150;
+        do {
+            v102 = e->nodes[v100].type;
+            if (!v102 || v102 == 3)
+                v103 = 1;
+            else
+                v103 = e->nodes[v100].len;
+            v104 = v100 - v103;
+            e->nodes[v104].next = v100;
+            v100 = v104;
+        } while (v104 != 0);
+        v105 = 0;
+        while (v105 < v150) {
+            v142 = e->nodes[v105].next;
+            dst = &e->nodes[v142];
+            enc_rc_symbol(c, dst->type);
+            if (dst->type == 0) {
+                u8 ch = (u8)dst->lit;
+                enc_literal_token(c, ch, O32(c, 46312));
+                A = O32(c, 46312) + 1u;
+                O32(c, 46312) = A;
+                if (A >= O32(c, 46320) + hs)
+                    sub_e799(c);
+                ctx_update(c, (i32)ch, O32(c, 46312));
+            } else if (dst->type == 1) {
+                i32 lenv = dst->len - (i32)minlen;
+                enc_tree_mask(c, c->p46496, (u32)lenv, 512u);
+                if (!enc_index_e985(c, (i32)dst->age))
+                    goto label180_done;
+                O32(c, 46536) = O32(c, 46532);
+                O32(c, 46532) = O32(c, 46528);
+                O32(c, 46528) = O32(c, 46524);
+                O32(c, 46524) = dst->offset;
+                enc_emit_match_bytes(c, dst->len, hs);
+            } else if (dst->type == 2) {
+                i32 lenv = dst->len - (i32)minlen;
+                u32 slot = (u32)dst->slot;
+                u32 dist;
+                enc_tree_mask(c, c->p46500, (u32)lenv, 512u);
+                enc_tree_mask(c, c->p46516, slot, 2u);
+                dist = O32(c, 46524 + 4u * slot);
+                for (s = (i32)slot; s > 0; s--)
+                    O32(c, 46524 + 4u * (u32)s)
+                        = O32(c, 46524 + 4u * (u32)(s - 1));
+                O32(c, 46524) = dist;
+                enc_emit_match_bytes(c, dst->len, hs);
+            } else if (dst->type == 3) {
+                u8 ch = hist_byte(c, (i32)(O32(c, 46312) - O32(c, 46320)));
+                enc_literal_token(c, ch, O32(c, 46312));
+                A = O32(c, 46312) + 1u;
+                O32(c, 46312) = A;
+                if (A >= O32(c, 46320) + hs)
+                    sub_e799(c);
+                ctx_update(c, (i32)ch, O32(c, 46312));
+            }
+            O32(c, 48604) = (u32)(((u32)dst->type
+                                   | (4u * O32(c, 48604))) & 0xFu);
+            v105 = v142;
+        }
+label180_done:
+        if ((i32)(margin + O32(c, 46312)) >= (i32)O32(c, 46316))
+            return;
+    }
+}
+
+static int enc_init(FPWCtx *c, FPWEnc **out)
+{
+    FPWEnc *e;
+    i32 i;
+    e = (FPWEnc *)calloc(1, sizeof(FPWEnc));
+    if (!e) return 0;
+    e->nodes_cap = V32(c, 48596) + 4097u;
+    e->nodes = (FPWDPNode *)calloc((size_t)e->nodes_cap, sizeof(FPWDPNode));
+    e->snapshot = (u8 *)malloc(48640);
+    if (!e->nodes || !e->snapshot || !enc_mf_init(e, c)) {
+        enc_mf_free(e);
+        free(e->nodes);
+        free(e->snapshot);
+        free(e);
+        return 0;
+    }
+    for (i = 1; i < 2048; i++) {
+        i32 v = 22528 - enc_log2_11(i);
+        e->high_cost[2048 - i] = v;
+        e->low_cost[i] = v;
+    }
+    *out = e;
+    return 1;
+}
+
+static void enc_free(FPWEnc *e)
+{
+    if (!e) return;
+    enc_mf_free(e);
+    free(e->nodes);
+    free(e->snapshot);
+    free(e->opts);
+    free(e);
 }
 
 unsigned char *fpw_compress(int method, const unsigned char *in,
                             unsigned int inlen, unsigned int *outlen)
 {
     FPWCtx *c;
+    FPWEnc *e = NULL;
     u32 memsize = 0x01000000u;
     i32 mode;
-    unsigned int idx, j;
+    u32 fed, hs, maxlen;
     unsigned char *res = NULL;
 
     if (!outlen) return NULL;
@@ -3052,6 +3932,8 @@ unsigned char *fpw_compress(int method, const unsigned char *in,
     if (!c) return NULL;
     if (!fpw_construct(c, memsize, mode)) goto done;
     if (!fpw_alloc_ptr_tables(c)) goto done;
+    if (!enc_init(c, &e)) goto done;
+    c->enc = e;
 
     c->enc_low = 0;
     c->enc_high = 0xFFFFFFFFu;
@@ -3064,88 +3946,38 @@ unsigned char *fpw_compress(int method, const unsigned char *in,
     enc_put_byte(c, (u8)((memsize >> 8) & 0xFFu));
     enc_put_byte(c, (u8)((memsize >> 16) & 0xFFu));
     enc_put_byte(c, (u8)((memsize >> 24) & 0xFFu));
+    O32(c, 48604) = 0;
+    O8(c, 46404) = 0;
 
-    for (idx = 0; idx < inlen; ) {
-        u8 ch = in[idx];
-        u32 v59;
-        FPWMatch best;
-        if (c->enc_err) goto done;
-        v59 = (u32)sub_e519(c, O32(c, 46312));
-        find_match(c, in, inlen, idx, v59, &best);
-        if (best.type != 0) {
-            i32 base = (i32)O32(c, 48596);
-            u32 lenv = (u32)(best.len - base);
-            enc_rc_symbol(c, best.type);
-            if (best.type == 1) {
-                enc_tree_mask(c, c->p46496, lenv, 512u);
-                if (!enc_index_e985(c, best.age)) goto done;
-                O32(c, 46536) = O32(c, 46532);
-                O32(c, 46532) = O32(c, 46528);
-                O32(c, 46528) = O32(c, 46524);
-                O32(c, 46524) = idx - best.src;
-            } else {
-                u32 dist = O32(c, 46524 + 4u * (u32)best.slot);
-                i32 s;
-                enc_tree_mask(c, c->p46500, lenv, 512u);
-                enc_tree_mask(c, c->p46516, (u32)best.slot, 2u);
-                for (s = best.slot; s > 0; s--)
-                    O32(c, 46524 + 4u * (u32)s) = O32(c, 46524 + 4u * (u32)(s - 1));
-                O32(c, 46524) = dist;
-            }
-            c->P1[v59][c->P2[v59] - c->P3[v59]] = idx;
-            c->P2[v59]++;
-            {
-                u32 H = O32(c, 46496);
-                if (c->P2[v59] == H + c->P3[v59])
-                    c->P3[v59] += H;
-            }
-            {
-                i32 k;
-                for (k = 0; k < best.len; k++)
-                    hist_set_wrap(c, (i32)(idx - O32(c, 46320)) + k,
-                                  in[idx + (u32)k]);
-            }
-            {
-                i32 k;
-                for (k = 0; k < best.len; k++) {
-                    u32 v57 = O32(c, 46304);
-                    O32(c, 46312) = O32(c, 46312) + 1u;
-                    if (O32(c, 46312) >= O32(c, 46320) + v57)
-                        sub_e799(c);
-                    ctx_update(c, (i32)in[idx + (u32)k], O32(c, 46312));
-                }
-            }
-            O32(c, 48604) = (u32)(((u32)best.type | (u8)(4u * O32(c, 48604))) & 0xFu);
-            idx += (u32)best.len;
-        } else {
-            enc_rc_symbol(c, 0);
-            pred_d1ee(c, O32(c, 46312));
-            for (j = 7; ; j--) {
-                u32 prob = (u32)pred_dc74(c, O32(c, 46312));
-                i32 b = (i32)((ch >> j) & 1u);
-                enc_split_bit(c, prob, b);
-                pred_e1be(c, b);
-                if (j == 0) break;
-            }
-            hist_set_wrap(c, (i32)(idx - O32(c, 46320)), ch);
-            c->P1[v59][c->P2[v59] - c->P3[v59]] = idx;
-            c->P2[v59]++;
-            {
-                u32 H = O32(c, 46496);
-                if (c->P2[v59] == H + c->P3[v59])
-                    c->P3[v59] += H;
-            }
-            {
-                u32 v57 = O32(c, 46304);
-                O32(c, 46312) = O32(c, 46312) + 1u;
-                if (O32(c, 46312) >= O32(c, 46320) + v57)
-                    sub_e799(c);
-            }
-            ctx_update(c, (i32)ch, O32(c, 46312));
-            O32(c, 48604) = (u32)((4u * O32(c, 48604)) & 0xFu);
-            idx++;
+    hs = V32(c, 46300);
+    maxlen = V32(c, 48596);
+    fed = 0;
+    while (fed < inlen) {
+        u32 A = O32(c, 46312);
+        u32 B = O32(c, 46316);
+        u32 C = O32(c, 46320);
+        u32 rem = (u32)inlen - fed;
+        u32 room = 0x10000u - (B - A);
+        u32 off;
+        if (rem > room) rem = room;
+        if (rem == 0) {
+            enc_run_parser(c, maxlen);
+            continue;
         }
+        off = B - C;
+        if (off >= hs) off -= hs;
+        if (off + rem <= hs) {
+            memcpy(c->hist + off, in + fed, rem);
+        } else {
+            u32 first = hs - off;
+            memcpy(c->hist + off, in + fed, first);
+            memcpy(c->hist, in + fed + first, rem - first);
+        }
+        O32(c, 46316) = B + rem;
+        fed += rem;
+        enc_run_parser(c, maxlen);
     }
+    enc_run_parser(c, 0);
 
     if (!c->enc_err) {
         enc_put_byte(c, (u8)(c->enc_low >> 24));
@@ -3164,6 +3996,7 @@ done:
         free(c->enc_buf);
         c->enc_buf = NULL;
     }
+    enc_free(e);
     free_ctx_fields(c);
     free(c);
     return res;

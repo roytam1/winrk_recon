@@ -334,8 +334,50 @@ PPMdJ is an adaptive PPM-style symbol model (context orders up to the order
 stored in the compact header) with range coding and exclusion. For text
 profiles it is wrapped by the WinRK text handler. The wrapper stores fragment
 metadata, optional side-channel formatting streams, and the main PPMdJ
-arithmetic stream. Custom external dictionaries (`.rkdict`) and custom
-charsets are outside `rkarc`'s current implementation.
+arithmetic stream. External `.rkdict` dictionaries and custom charsets are
+supported; dictionary lookup checks the explicit directory set by
+`ppmd_text_set_dict_dir`, `RKARC_DICT_DIR`, the current directory, and the
+executable directory.
+
+### Legacy WinRK 1.14 codecs and container (read support)
+
+WinRK 1.14 (`orig/WinRK114.exe`) writes archives with:
+
+- metadata section markers `0xA2`/`0xA4`/`0xA6` instead of
+  `0xC2`/`0xC4`/`0xC6`;
+- legacy metadata sections compressed with the raw ROLZ stream codec
+  (`model_size = 0x00200000`);
+- legacy metadata records encoded as minimal big-endian byte fields rather
+  than varints;
+- data blocks using either the generic outer type `1` (binary/non-text
+  fragments) or the text-handler outer wrapper type `2` (with extra outer
+  types `3`/`4` possible), and an inner codec method byte.
+
+Legacy inner method headers after the method byte:
+
+| Method | Variant | Header |
+|---:|---|---|
+| 0 | ROLZ (`rolz` / `fast`) | `u32 model_size` LE, then flags/wrapper or raw stream |
+| 1 | PPMD (`ppmd`) / PPMZ (`ppmz`) | `u32 model_size` LE, `u8 variant` (`6` PPMD, `7` PPMZ), `u8`, `u8 ppm_order`, `u8`, then flags/wrapper or raw stream |
+| 3 | BitStream LSB | `u8 bit_stream_order` |
+| 4 | BitStream MSB | `u8 bit_stream_order` |
+| 14 | PPMdJ (newer text wrapper) | compact packed header `u16` (memory/order), then flags/wrapper |
+
+Outer type `2`/`3`/`4` wrapper records have the same fragment descriptor and
+side-channel layout documented for method 14. `flags` bit 0 selects side
+streams (`u32 stream_count[2]` plus zero or more auxiliary streams encoded
+with the same codec), bit 1 text/punctuation behavior, bit 2 punctuation,
+and bit 3 custom charset ranges. Auxiliary streams are decoded for their
+declared output byte counts; their consumed input bytes locate the main
+stream. The codec output is a WinRK text-token stream which must be passed
+through the text handler transform (`flags`) to produce the original file
+bytes.
+
+`rkarc` reads legacy archives if the corresponding codec is implemented:
+legacy ROLZ (`src/rolzlegdec.c`), legacy BitStream LSB/MSB
+(`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) are decoded and
+verified against samples in `testdata/legacy_*.rk`. Creation still emits the
+modern WinRK v2 container/profile methods.
 
 ## 5. `rkarc` implementation notes
 
@@ -345,7 +387,15 @@ charsets are outside `rkarc`'s current implementation.
 - `src/fastenc.c`: real match-finding Fast compressor for methods 11/12/15.
 - `src/fpwdec.c`: FPW decompressor and match-finding compressor (methods 6..9).
 - `src/pwcmdec.c`: PWCM decompressor and context-mixing compressor (method 5).
-- `src/ppmdjdec.c`: PPMdJ model + WinRK text-handler decompressor and adaptive
-  PPM model compressor (method 14).
+- `src/ppmdjdec.c`: PPMdJ model + WinRK text-handler decompressor, rkdict
+  loading, text transform and adaptive PPM model compressor (method 14), plus
+  the generic text-wrapper stream driver shared by legacy codecs.
+- `src/rolzlegdec.c`: legacy WinRK 1.14 ROLZ decoder (method 0 and legacy
+  metadata sections).
+- `src/bslegdec.c`: legacy WinRK 1.14 BitStream LSB/MSB decoders (methods 3/4).
+- `src/ppmdlegdec.c`: legacy WinRK 1.14 PPMD and PPMZ decoder (method 1).
 - `testdata/`: WinRK-created method samples (`method05.rk` through
-  `method14.rk`) and expected raw files.
+  `method14.rk`), legacy samples (`legacy_rolz.rk`, `legacy_ppmd.rk`,
+  `legacy_ppmz.rk`, `legacy_bslsb.rk`, `legacy_bsmsb.rk`,
+  `legacy_store.rk`) and expected raw files (`wrtest.bin`, `wrtest.txt`,
+  `dicttest.txt`).

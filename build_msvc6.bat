@@ -1,5 +1,5 @@
 @echo off
 call "C:\Program Files (x86)\Microsoft Visual Studio\VC98\Bin\VCVARS32.BAT"
-cl /nologo /O2 /W3 /Ferkarc.exe src\rkarc.c src\fastdec.c src\fastenc.c src\fpwdec.c src\pwcmdec.c src\ppmdjdec.c
+cl /nologo /O2 /W3 /Ferkarc.exe src\rkarc.c src\fastdec.c src\fastenc.c src\fpwdec.c src\pwcmdec.c src\ppmdjdec.c src\rolzlegdec.c src\bslegdec.c src\ppmdlegdec.c
 if errorlevel 1 exit /b 1
 del /Q *.obj 2>NUL

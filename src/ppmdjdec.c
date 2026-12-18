@@ -1,6 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -16,6 +22,8 @@ static void w32(u8 *p, u32 v) {
     p[0] = (u8)v; p[1] = (u8)(v >> 8);
     p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
 }
+
+#include "ppmd_dict_blob.h"
 
 static const signed char g_see[12] = {
     16, -10, 1, 51, 14, 89, 23, 35, 64, 26, -42, 43
@@ -35,6 +43,8 @@ typedef struct {
     u32 src_len;
     u32 src_pos;
     int eof;
+    int (*raw_get)(void *ctx);
+    void *raw_ctx;
 } Ppm;
 
 static u8 *AT(Ppm *s, u32 off) { return s->ar + off - 1; }
@@ -726,15 +736,15 @@ static u32 update_symbol(Ppm *s, u32 ctx)
                     return (u32)AT(s, v22)[2];
                 }
             }
-            /* restart stub */
-            return 0xFFFFFFFFu;
+            /* Deterministic model restart fallback on allocation failure. */
+            do { model_start(s); s->cur = 0; return 0u; } while (0);
         }
         AT(s, s->p184)[0] = (u8)v6;
         {
             u32 v27 = s->p184 + 1;
             u32 v28 = v27; /* offset; original = ptr - base +1 */
             s->p184 = v27;
-            if (v27 >= s->p188) return 0xFFFFFFFFu;
+            if (v27 >= s->p188) do { model_start(s); s->cur = 0; return 0u; } while (0);
             if (v7) {
                 if (v7 >= s->p188) goto LABEL21;
                 result = ctx_create(s, 0, result, ctx);
@@ -760,14 +770,14 @@ LABEL21:
                             if (v32) {
                                 if (v32 & 1) {
                                     u32 v33 = extend_context(s, r32(AT(s, v19) + 4), (v32 + 1) >> 1);
-                                    if (!v33) return 0xFFFFFFFFu;
+                                    if (!v33) do { model_start(s); s->cur = 0; return 0u; } while (0);
                                     w32(AT(s, v19) + 4, v33);
                                 }
                                 v35 = (u32)r16(AT(s, v19) + 2) + ((u32)m[776 + v30] >> 3);
                             } else {
                                 u32 v36 = alloc_large(s, 1);
                                 u32 v37, v38, v39;
-                                if (!v36) return 0xFFFFFFFFu;
+                                if (!v36) do { model_start(s); s->cur = 0; return 0u; } while (0);
                                 v37 = r32(AT(s, v19) + 4);
                                 w16(AT(s, v36), r16(AT(s, v19) + 2));
                                 w32(AT(s, v36) + 2, v37);
@@ -818,7 +828,7 @@ LABEL21:
                     return result;
                 }
             }
-            return 0xFFFFFFFFu;
+            do { model_start(s); s->cur = 0; return 0u; } while (0);
         }
     }
 }
@@ -1179,9 +1189,20 @@ static int read_raw(Ppm *s)
 /* 21750 */
 static int decode_byte(Ppm *s)
 {
-    u8 *m = s->M;
-    u32 v2 = s->root;
-    int v25 = 0;
+    u8 *m;
+    u32 v2;
+    int v25;
+    if (s->raw_get) {
+        int c = s->raw_get(s->raw_ctx);
+        if (c < 0) {
+            s->eof = 1;
+            return -1;
+        }
+        return c;
+    }
+    m = s->M;
+    v2 = s->root;
+    v25 = 0;
     if (AT(s, v2)[0]) {
         ctx_decode_list(s, v2);
         {
@@ -1291,11 +1312,550 @@ static void ppmd_free(Ppm *s)
     if (s->ar) { free(s->ar); s->ar = NULL; }
 }
 
-/* ---- TextDecoderBase 421D9A minimal port (flags&8 == 0) ---- */
+/* ===================== WinRK text dictionary (rkdict) support ===================== */
+
+#define PPMD_DICT_COUNT 3
+
+typedef struct DictEntry {
+    u8 *word;
+    u16 len;
+    u8 cls;           /* 0: 0xff group (128), 1: 0xfe group (16384), 2: 0xfd */
+    u32 rank;
+    struct DictEntry *next;
+} DictEntry;
+
+typedef struct PpmDict {
+    DictEntry *entries;
+    DictEntry **sorted;
+    DictEntry **hash;
+    u8 *wordbuf;
+    u32 count;
+    int loaded;
+} PpmDict;
+
+static PpmDict g_ppmd_dicts[PPMD_DICT_COUNT];
+static int g_ppmd_dict_tried[PPMD_DICT_COUNT];
+static char g_ppmd_dict_dir[1024];
+
+void ppmd_text_set_dict_dir(const char *dir)
+{
+    if (!dir) {
+        g_ppmd_dict_dir[0] = 0;
+    } else {
+        strncpy(g_ppmd_dict_dir, dir, sizeof(g_ppmd_dict_dir) - 1u);
+        g_ppmd_dict_dir[sizeof(g_ppmd_dict_dir) - 1u] = 0;
+    }
+}
+
+static u32 dict_fnv32(const u8 *p, u32 n)
+{
+    u32 h = 2166136261u;
+    u32 i;
+    for (i = 0; i < n; ++i) {
+        h ^= (u32)p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int dict_read_file(const char *path, u8 **data, u32 *dlen)
+{
+    FILE *f;
+    long sz;
+    u8 *buf;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    sz = ftell(f);
+    if (sz <= 8 || sz > 16L * 1024L * 1024L) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    buf = (u8 *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return 0;
+    }
+    fclose(f);
+    *data = buf;
+    *dlen = (u32)sz;
+    return 1;
+}
+
+static int dict_join_try(const char *dir, const char *name, u8 **data, u32 *dlen)
+{
+    char path[1400];
+    u32 dl, nl, i;
+    if (!dir || !dir[0]) return 0;
+    dl = (u32)strlen(dir);
+    nl = (u32)strlen(name);
+    if (dl + nl + 2u > (u32)sizeof(path)) return 0;
+    memcpy(path, dir, dl);
+    if (path[dl - 1] != '/' && path[dl - 1] != '\\') path[dl++] = '/';
+    memcpy(path + dl, name, nl + 1u);
+    for (i = 0; i < dl + nl; ++i) {
+        if (path[i] == '\\') path[i] = '/';
+    }
+    return dict_read_file(path, data, dlen);
+}
+
+static int dict_exe_dir(char *out, u32 outcap)
+{
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)outcap);
+    DWORD i;
+    if (n == 0 || n >= outcap) return 0;
+    for (i = n; i > 0; --i) {
+        if (out[i - 1] == '\\' || out[i - 1] == '/') {
+            out[i - 1] = 0;
+            return 1;
+        }
+    }
+#else
+    (void)out; (void)outcap;
+#endif
+    return 0;
+}
+
+static int dict_locate_file(int lang, const char *name, u8 **data, u32 *dlen)
+{
+    static const char * const names[PPMD_DICT_COUNT] = {
+        "english.rkdict", "german.rkdict", "russian.rkdict"
+    };
+    const char *env;
+    char exedir[1024];
+    (void)lang;
+    if (g_ppmd_dict_dir[0] && dict_join_try(g_ppmd_dict_dir, name, data, dlen))
+        return 1;
+    env = getenv("RKARC_DICT_DIR");
+    if (env && env[0] && dict_join_try(env, name, data, dlen))
+        return 1;
+    if (dict_read_file(name, data, dlen))
+        return 1;
+    if (dict_exe_dir(exedir, (u32)sizeof(exedir))) {
+        if (dict_join_try(exedir, name, data, dlen))
+            return 1;
+    }
+    /* Keep names referenced for older compilers. */
+    if (names[0][0] == 0) return 0;
+    return 0;
+}
+
+static int dict_hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static u8 *dict_decode_blob(const char * const *chunks, u32 nchunks, u32 clen)
+{
+    u8 *out;
+    u32 oi = 0;
+    u32 ci, si;
+    int hi = -1;
+    out = (u8 *)malloc((size_t)(clen ? clen : 1u));
+    if (!out) return 0;
+    for (ci = 0; ci < nchunks && oi < clen; ++ci) {
+        const char *s = chunks[ci];
+        for (si = 0; s[si]; ++si) {
+            int v = dict_hexval((unsigned char)s[si]);
+            if (v < 0) { free(out); return 0; }
+            if (hi < 0) hi = v;
+            else {
+                if (oi >= clen) { free(out); return 0; }
+                out[oi++] = (u8)((hi << 4) | v);
+                hi = -1;
+            }
+        }
+    }
+    if (hi >= 0 || oi != clen) { free(out); return 0; }
+    return out;
+}
+
+static u32 dict_hash16(const u8 *b, u32 n)
+{
+    u32 v4 = 0, v5 = 0, v6 = 0, v8 = 113, v9, v10;
+    u32 p = 0;
+    if (n >= 2u) {
+        do {
+            v4 = (v4 + v8 * (u32)b[p]) & 0xFFFFu;
+            v9 = (2u * v8 - 1u) & 0xFFFFu;
+            v10 = (v9 * (u32)b[p + 1]) & 0xFFFFu;
+            p += 2u;
+            v6 = (v6 + v10) & 0xFFFFu;
+            v8 = (2u * v9 - 1u) & 0xFFFFu;
+        } while (p < n - 1u);
+    }
+    if (p < n) v5 = (v8 * (u32)b[p]) & 0xFFFFu;
+    return (v5 + v6 + v4) & 0xFFFFu;
+}
+
+static int dict_cmp_len_idx(DictEntry **arr, u32 a, u32 b)
+{
+    if (arr[a]->len < arr[b]->len) return -1;
+    if (arr[a]->len > arr[b]->len) return 1;
+    return 0;
+}
+
+static void dict_swap_idx(DictEntry **arr, u32 a, u32 b)
+{
+    DictEntry *t;
+    if (a == b) return;
+    t = arr[a]; arr[a] = arr[b]; arr[b] = t;
+}
+
+/* Port of the MSVC 9 qsort partitioning used by WinRK.exe.  The exact order
+   of equal-length words matters because ranks are assigned in this order. */
+static void dict_shortsort(DictEntry **arr, u32 base, u32 end)
+{
+    u32 first_plus, i, maxp;
+    if (end <= base) return;
+    first_plus = base + 1u;
+    for (;;) {
+        i = first_plus;
+        maxp = base;
+        if (i <= end) {
+            for (;;) {
+                if (dict_cmp_len_idx(arr, i, maxp) > 0) maxp = i;
+                ++i;
+                if (i > end) break;
+            }
+        }
+        dict_swap_idx(arr, maxp, end);
+        if (end == base) return;
+        --end;
+        if (end <= base) return;
+    }
+}
+
+static void dict_qsort_len(DictEntry **arr, u32 n)
+{
+    u32 st_base[128], st_end[128];
+    int sp = 0;
+    u32 base, end;
+    if (n < 2u) return;
+    base = 0;
+    end = n - 1u;
+    for (;;) {
+        u32 count = end - base + 1u;
+        if (count <= 8u) {
+            dict_shortsort(arr, base, end);
+            goto L_pop;
+        }
+        {
+            u32 pivot = base + (count >> 1);
+            u32 low, high, hi_end;
+            if (dict_cmp_len_idx(arr, base, pivot) > 0)
+                dict_swap_idx(arr, base, pivot);
+            if (dict_cmp_len_idx(arr, base, end) > 0)
+                dict_swap_idx(arr, base, end);
+            if (dict_cmp_len_idx(arr, pivot, end) > 0)
+                dict_swap_idx(arr, pivot, end);
+            low = base;
+            high = end;
+            hi_end = end;
+L_5d2e70:
+            if (pivot > low) {
+                ++low;
+                if (low < pivot) {
+                    for (;;) {
+                        if (dict_cmp_len_idx(arr, low, pivot) > 0) {
+                            if (pivot > low) goto L_5d2ea4;
+                            goto L_5d2e90;
+                        }
+                        ++low;
+                        if (low >= pivot) goto L_5d2e90;
+                    }
+                }
+            }
+L_5d2e90:
+            for (;;) {
+                ++low;
+                if (low > hi_end) goto L_5d2ea4;
+                if (dict_cmp_len_idx(arr, low, pivot) <= 0) continue;
+                goto L_5d2ea4;
+            }
+L_5d2ea4:
+            --high;
+            while (high > pivot && dict_cmp_len_idx(arr, high, pivot) > 0)
+                --high;
+            if (low > high) goto L_5d2eed;
+            dict_swap_idx(arr, low, high);
+            if (pivot == high) pivot = low;
+            goto L_5d2e70;
+L_5d2eed:
+            ++high;
+            if (pivot >= high) goto L_5d2f10;
+L_5d2ef4:
+            --high;
+            if (high <= pivot) goto L_5d2f10;
+            if (dict_cmp_len_idx(arr, high, pivot) == 0) goto L_5d2ef4;
+            if (pivot < high) goto L_5d2f29;
+L_5d2f10:
+            --high;
+            if (high <= base) goto L_5d2f29;
+            if (dict_cmp_len_idx(arr, high, pivot) == 0) goto L_5d2f10;
+L_5d2f29:
+            {
+                u32 old_end = end;
+                u32 left_len = high - base;
+                u32 right_len = old_end - low;
+                if (left_len < right_len) {
+                    if (low < old_end) {
+                        st_base[sp] = low; st_end[sp] = old_end; ++sp;
+                    }
+                    if (base < high) {
+                        end = high;
+                        continue;
+                    }
+                } else {
+                    if (base < high) {
+                        st_base[sp] = base; st_end[sp] = high; ++sp;
+                    }
+                    if (low < old_end) {
+                        base = low;
+                        continue;
+                    }
+                }
+            }
+        }
+L_pop:
+        if (sp <= 0) return;
+        --sp;
+        base = st_base[sp];
+        end = st_end[sp];
+    }
+}
+
+static int dict_parse_stream(PpmDict *d, const u8 *raw, u32 rawlen, u32 count)
+{
+    u32 pos = 0, i, cls;
+    u32 cnt[3];
+    u32 off[3];
+    u32 prevlen = 0;
+    u8 *prevptr = 0;
+    u8 *words;
+    DictEntry *ents;
+    DictEntry **ord;
+    DictEntry **sorted;
+    DictEntry **hash;
+
+    if (count == 0 || count > 2000000u) return 0;
+    {
+        u32 p = 0, pl = 0, need = 0, total_sz = 0;
+        for (i = 0; i < count; ++i) {
+            u32 b0, L, len;
+            if (p + 2u > rawlen) return 0;
+            b0 = raw[p++];
+            L = raw[p++];
+            if (b0 < 0xFCu || b0 > 0xFFu) return 0;
+            if (L > pl) return 0;
+            len = L;
+            while (p < rawlen && raw[p] != 32u) {
+                ++p; ++len;
+                if (len > 255u) return 0;
+            }
+            if (p >= rawlen) return 0;
+            ++p;
+            pl = len;
+            if (need > 0x7FFFFFFFu - len - 1u) return 0;
+            need += len + 1u;
+            if (total_sz > 0x7FFFFFFFu - 2u) return 0;
+            total_sz += 2u;
+        }
+        if (p != rawlen) return 0;
+        ents = (DictEntry *)calloc((size_t)count, sizeof(DictEntry));
+        words = (u8 *)malloc((size_t)(need ? need : 1u));
+        ord = (DictEntry **)malloc((size_t)count * sizeof(DictEntry *));
+        if (!ents || !words || !ord) {
+            if (ents) free(ents);
+            if (words) free(words);
+            if (ord) free(ord);
+            return 0;
+        }
+    }
+    {
+        u32 wp = 0;
+        for (i = 0; i < count; ++i) {
+            u32 b0, L, len;
+            u8 *dst;
+            if (pos + 2u > rawlen) goto parse_fail;
+            b0 = raw[pos++];
+            L = raw[pos++];
+            if (b0 < 0xFCu || b0 > 0xFFu) goto parse_fail;
+            cls = 255u - b0;
+            if (cls > 2u) goto parse_fail;
+            if (L > prevlen) goto parse_fail;
+            dst = words + wp;
+            if (L) memcpy(dst, prevptr, L);
+            len = L;
+            while (pos < rawlen && raw[pos] != 32u) {
+                if (len >= 255u) goto parse_fail;
+                dst[len++] = raw[pos++];
+            }
+            if (pos >= rawlen) goto parse_fail;
+            ++pos; /* delimiter */
+            dst[len] = 0;
+            ents[i].word = dst;
+            ents[i].len = (u16)len;
+            ents[i].cls = (u8)cls;
+            ents[i].rank = 0;
+            ents[i].next = 0;
+            ord[i] = &ents[i];
+            prevptr = dst;
+            prevlen = len;
+            wp += len + 1u;
+        }
+        if (pos != rawlen) goto parse_fail;
+    }
+    dict_qsort_len(ord, count);
+    cnt[0] = cnt[1] = cnt[2] = 0;
+    for (i = 0; i < count; ++i) {
+        DictEntry *e = ord[i];
+        e->rank = cnt[e->cls]++;
+    }
+    if (cnt[0] != 128u || cnt[1] != 16384u) goto parse_fail;
+    off[0] = 0;
+    off[1] = 128u;
+    off[2] = 16512u;
+    sorted = (DictEntry **)calloc((size_t)count, sizeof(DictEntry *));
+    hash = (DictEntry **)calloc(65536u, sizeof(DictEntry *));
+    if (!sorted || !hash) {
+        if (sorted) free(sorted);
+        if (hash) free(hash);
+        goto parse_fail;
+    }
+    for (i = 0; i < count; ++i) {
+        DictEntry *e = &ents[i];
+        sorted[off[e->cls] + e->rank] = e;
+    }
+    for (i = 0; i < count; ++i) {
+        DictEntry *e = &ents[i];
+        u32 h = dict_hash16(e->word, e->len);
+        e->next = hash[h];
+        hash[h] = e;
+    }
+    free(ord);
+    d->entries = ents;
+    d->wordbuf = words;
+    d->sorted = sorted;
+    d->hash = hash;
+    d->count = count;
+    d->loaded = 1;
+    return 1;
+parse_fail:
+    free(ents);
+    free(words);
+    free(ord);
+    return 0;
+}
+
+static DictEntry *dict_lookup(PpmDict *d, const u8 *word, u32 len)
+{
+    u32 h;
+    DictEntry *e;
+    if (!d || !d->loaded) return 0;
+    h = dict_hash16(word, len);
+    e = d->hash[h];
+    while (e) {
+        if ((u32)e->len == len && memcmp(e->word, word, (size_t)len) == 0)
+            return e;
+        e = e->next;
+    }
+    return 0;
+}
+
+static PpmDict *dict_get(int lang)
+{
+    static const char * const names[PPMD_DICT_COUNT] = {
+        "english.rkdict", "german.rkdict", "russian.rkdict"
+    };
+    const char * const *chunks = 0;
+    u32 nchunks = 0, clen = 0, rawsz = 0, fnv = 0;
+    u8 *file = 0;
+    u32 flen = 0;
+    u32 count, mem, h;
+    PpmDict *d;
+    u8 *comp = 0, *raw = 0;
+
+    if (lang < 0 || lang >= PPMD_DICT_COUNT) return 0;
+    d = &g_ppmd_dicts[lang];
+    if (d->loaded) return d;
+    if (g_ppmd_dict_tried[lang]) return 0;
+    g_ppmd_dict_tried[lang] = 1;
+
+    if (!dict_locate_file(lang, names[lang], &file, &flen)) return 0;
+    if (flen < 8) { free(file); return 0; }
+    count = r32(file);
+    mem = r32(file + 4);
+    (void)mem;
+    h = dict_fnv32(file, flen);
+    free(file);
+
+    if (lang == 0) {
+        chunks = g_ppmd_dict_english_chunks;
+        nchunks = g_ppmd_dict_english_nchunks;
+        clen = g_ppmd_dict_english_clen;
+        rawsz = g_ppmd_dict_english_raw;
+        fnv = g_ppmd_dict_english_fnv;
+    } else if (lang == 1) {
+        chunks = g_ppmd_dict_german_chunks;
+        nchunks = g_ppmd_dict_german_nchunks;
+        clen = g_ppmd_dict_german_clen;
+        rawsz = g_ppmd_dict_german_raw;
+        fnv = g_ppmd_dict_german_fnv;
+    } else {
+        chunks = g_ppmd_dict_russian_chunks;
+        nchunks = g_ppmd_dict_russian_nchunks;
+        clen = g_ppmd_dict_russian_clen;
+        rawsz = g_ppmd_dict_russian_raw;
+        fnv = g_ppmd_dict_russian_fnv;
+    }
+    if (h != fnv) return 0;
+
+    comp = dict_decode_blob(chunks, nchunks, clen);
+    if (!comp) return 0;
+    raw = (u8 *)malloc((size_t)rawsz);
+    if (!raw) { free(comp); return 0; }
+    {
+        Ppm p;
+        u32 i;
+        if (!ppmd_init(&p, comp, clen, 20u << 20, 12)) {
+            free(comp); free(raw); return 0;
+        }
+        for (i = 0; i < rawsz; ++i) {
+            int c1 = decode_byte(&p);
+            int c2;
+            if (c1 != 17) {
+                ppmd_free(&p); free(comp); free(raw); return 0;
+            }
+            c2 = decode_byte(&p);
+            if (c2 < 0) {
+                ppmd_free(&p); free(comp); free(raw); return 0;
+            }
+            raw[i] = (u8)c2;
+        }
+        ppmd_free(&p);
+    }
+    free(comp);
+    if (!dict_parse_stream(d, raw, rawsz, count)) {
+        free(raw);
+        return 0;
+    }
+    free(raw);
+    return d;
+}
+
+/* ===================== TextDecoderBase (full WinRK transform) ===================== */
+
 typedef struct {
-    u8 cls[256];
-    u8 type[256];
-    u8 map[256];
+    u8 cls[256];      /* handler class map: 0 letters/quote, 1 punctuation, 2 custom */
+    u8 type[256];     /* encoding type: 0 other, 1 lower, 2 upper */
+    u8 map[256];      /* encoding case-conversion map */
+    u8 custom[256];   /* custom charset bytes in stream order */
+    u32 custom_count;
+    u8 dict_map[256]; /* custom char -> reverse base-128 digit */
+    PpmDict *dict;
     u8 buf[256];
     u32 count;
     u32 pos;
@@ -1305,29 +1865,36 @@ typedef struct {
     u32 counter;
 } Txt;
 
-static void txt_init(Txt *t, u8 flags)
+static void txt_init(Txt *t, u8 flags, const u8 *custom, u32 custom_count,
+                     PpmDict *dict)
 {
     int c;
     memset(t, 0, sizeof(*t));
     t->flags = flags;
     t->pending = -1;
+    t->dict = dict;
+    t->custom_count = custom_count;
+    if (custom_count) memcpy(t->custom, custom, (size_t)custom_count);
     for (c = 0; c < 256; ++c) {
         int ty = 0;
         if (c >= 'A' && c <= 'Z') ty = 2;
         else if (c >= 'a' && c <= 'z') ty = 1;
         t->type[c] = (u8)ty;
         t->map[c] = (u8)c;
-        t->cls[c] = (c == 39 || ty > 0) ? 0 : 1;
+        t->cls[c] = (u8)((c == 39 || ty > 0) ? 0 : 1);
     }
     for (c = 'A'; c <= 'Z'; ++c) t->map[c] = (u8)(c + 32);
     for (c = 'a'; c <= 'z'; ++c) t->map[c] = (u8)(c - 32);
-    t->cls[0] = 2;
-}
-
-static u8 txt_toupper(Txt *t, u8 c)
-{
-    if (t->type[c] == 1) return t->map[c];
-    return c;
+    if (custom_count) {
+        u32 k;
+        memset(t->dict_map, 0, sizeof(t->dict_map));
+        for (k = 0; k < custom_count; ++k) {
+            u8 ch = custom[k];
+            t->cls[ch] = 2;
+            if (k < 256u)
+                t->dict_map[custom[custom_count - 1u - k]] = (u8)k;
+        }
+    }
 }
 
 static int txt_isspace_punct(int c)
@@ -1335,107 +1902,166 @@ static int txt_isspace_punct(int c)
     return c == '.' || c == ',' || c == '?' || c == '!' || c == ';' || c == ':';
 }
 
+static int txt_append_dict(Txt *t, Ppm *p, u32 idx, int v31)
+{
+    DictEntry *de;
+    u32 j;
+    (void)p;
+    if (!t->dict || idx >= t->dict->count) return 0;
+    de = t->dict->sorted[idx];
+    for (j = 0; j < (u32)de->len && t->count < 250u; ++j) {
+        u8 ch = de->word[j];
+        if (v31 && t->type[ch] == 1u) ch = t->map[ch];
+        t->buf[t->count++] = ch;
+    }
+    return 1;
+}
+
 static int text_next(Txt *t, Ppm *p)
 {
+    int v30;
+    int v5;
+    int v31;
+    u32 v22;
+    u32 v23;
+    int v24;
     int v7;
-    int v10, v11;
-    u32 v27;
-    int v25;
-    u32 v26;
-    int v28;
+
     t->counter++;
     if (t->count) {
-        u32 v6 = t->pos++;
-        v7 = t->buf[v6];
-        if (v6 + 1 == t->count) t->count = 0;
+        u32 idx = t->pos++;
+        v7 = t->buf[idx];
+        v30 = v7;
+        if (t->pos == t->count) t->count = 0;
         goto LABEL72;
     }
     if (t->pending == -1) {
         int b = decode_byte(p);
         if (b < 0) return -1;
-        v7 = b;
+        v5 = b; v30 = b;
     } else {
-        v7 = t->pending;
+        int b = t->pending;
         t->pending = -1;
+        v5 = b; v30 = b;
     }
-    if (v7 == 17) {
+    if (v5 == 17) {
         int b = decode_byte(p);
         if (b < 0) return -1;
-        v7 = b;
+        v7 = b; v30 = b;
         goto LABEL72;
     }
-    if (v7 == 39 || t->cls[v7] == 1) {
-        if (v7 == 20) { v10 = 1; goto LABEL19; }
-        if (v7 != 18 && v7 != 19) goto LABEL72;
+    if (v5 == 39 || t->cls[v5] == 1) {
+        if (v5 == 20) goto LABEL17;
+        if (v5 != 18) {
+            if (v5 != 19) { v7 = v5; goto LABEL72; }
+            v5 = v30;
+        }
     }
-    {
-        int v9 = (v7 == 20);
-        if (v7 != 20) v9 = (v7 == 19);
-        if (v9) { v10 = 1; goto LABEL19; }
+    if (v5 != 20) {
+        v31 = 0;
+        if (v5 != 19) goto LABEL18;
     }
-    v10 = 0;
-LABEL19:
-    v11 = v10;
+LABEL17:
+    v31 = 1;
+LABEL18:
+    v7 = v5;
     t->count = 0;
-    if (t->cls[v7] && t->cls[v7] != 2) {
-        int b = decode_byte(p);
-        if (b < 0) return -1;
-        t->pending = b;
-    } else {
-        t->pending = v7;
-    }
-    while (t->count < 250) {
-        int v12 = t->pending;
-        if (v12 < 0) return -1;
-        if (v12 == 20) {
-            v11 = !v11;
-            goto LABEL51;
-        }
-        if (t->cls[v12]) break;
-        if (v11) {
-            t->buf[t->count++] = txt_toupper(t, (u8)v12);
+    {
+        u8 v8 = t->cls[v5];
+        if (!v8 || v8 == 2) {
+            t->pending = v7;
         } else {
-            t->buf[t->count++] = (u8)v12;
+            int b = decode_byte(p);
+            if (b < 0) return -1;
+            t->pending = b;
         }
-LABEL51:
+    }
+    while (t->count < 250u) {
+        int v9 = t->pending;
+        if (v9 < 0) return -1;
+        if (v9 == 20) {
+            v31 = !v31;
+        } else if ((t->flags & 8u) && t->custom_count > 0u
+                   && v9 == (int)t->custom[0]) {
+            int b = decode_byte(p);
+            u32 idx;
+            if (b < 0) return -1;
+            idx = (u32)t->dict_map[(u8)b];
+            if (!txt_append_dict(t, p, idx, v31)) return -1;
+        } else if ((t->flags & 8u) && t->custom_count > 1u
+                   && v9 == (int)t->custom[1]) {
+            int b1, b2;
+            u32 idx;
+            b1 = decode_byte(p);
+            if (b1 < 0) return -1;
+            b2 = decode_byte(p);
+            if (b2 < 0) return -1;
+            idx = (((u32)t->dict_map[(u8)b1] + 1u) << 7)
+                + (u32)t->dict_map[(u8)b2];
+            if (!txt_append_dict(t, p, idx, v31)) return -1;
+        } else if ((t->flags & 8u) && t->custom_count > 2u
+                   && v9 == (int)t->custom[2]) {
+            int b1, b2, b3;
+            u32 idx;
+            b1 = decode_byte(p);
+            if (b1 < 0) return -1;
+            b2 = decode_byte(p);
+            if (b2 < 0) return -1;
+            b3 = decode_byte(p);
+            if (b3 < 0) return -1;
+            idx = ((((u32)t->dict_map[(u8)b1] << 7)
+                    + (u32)t->dict_map[(u8)b2] + 129u) << 7)
+                + (u32)t->dict_map[(u8)b3];
+            if (!txt_append_dict(t, p, idx, v31)) return -1;
+        } else {
+            u8 ch;
+            if (t->cls[v9]) break;
+            ch = (u8)t->pending;
+            if (v31 && t->type[ch] == 1u) ch = t->map[ch];
+            t->buf[t->count++] = ch;
+        }
         {
             int b = decode_byte(p);
             if (b < 0) return -1;
             t->pending = b;
         }
     }
-    v27 = t->count;
-    v25 = 1;
-    v26 = 0;
-    if (t->count) {
-        while (v25) {
-            v28 = t->buf[v26++];
-            v25 = (t->type[v28] != 2);
-            if (v26 >= t->count) goto LABEL55;
+    v22 = t->count;
+    v23 = 0;
+    v24 = 1;
+    if (v22) {
+        while (v24) {
+            v24 = (t->type[t->buf[v23]] != 2u);
+            ++v23;
+            if (v23 >= v22) {
+                if (!v24) break;
+                goto LABEL57;
+            }
         }
-        goto LABEL63;
-    }
-LABEL55:
-    if (v25) {
+    } else {
+LABEL57:
         if (t->last == '.') {
-            if (v7 == 18) goto LABEL63;
-        } else if (v7 != 18) {
-            goto LABEL63;
+            if (v30 == 18) goto LABEL64;
+        } else if (v30 != 18) {
+            goto LABEL64;
         }
-        t->buf[0] = txt_toupper(t, t->buf[0]);
+        if (v22 && t->type[t->buf[0]] == 1u)
+            t->buf[0] = t->map[t->buf[0]];
     }
-LABEL63:
-    if (v27 == 1) {
+LABEL64:
+    if (v22 == 1u) {
         u8 c = t->buf[0];
-        if (c == 105 || c == 73) {
-            t->buf[0] = (u8)(v7 == 18 ? 105 : 73);
-        }
+        if (c == 105u || c == 73u)
+            t->buf[0] = (u8)(v30 != 18 ? 73 : 105);
     }
-    v7 = t->buf[0];
+    v30 = t->buf[0];
     t->pos = 1;
-    if (v27 <= 1) t->count = 0;
+    if (v22 <= 1u) t->count = 0;
+    v7 = v30;
+    goto LABEL72;
+
 LABEL72:
-    if (v7 == 32 && (t->flags & 2)) {
+    if (v7 == 32 && (t->flags & 2u)) {
         if (t->pending == -1) {
             int b = decode_byte(p);
             if (b < 0) return -1;
@@ -1449,7 +2075,6 @@ LABEL72:
     if (v7 != 32 && v7 != 10) t->last = (u8)v7;
     return v7;
 }
-
 
 /* ===================== WinRK TextDecompressHandler framing ===================== */
 
@@ -1486,6 +2111,441 @@ static int rd_u32(const u8 *buf, u32 len, u32 *pos, u32 *v)
     return 1;
 }
 
+/* ===================== Side-channel EOL/text formatting replay ===================== */
+
+typedef struct {
+    const u8 *data;
+    u32 len;
+    u32 pos;
+} SideStream;
+
+typedef struct {
+    const u8 *data;
+    u32 len;
+    u32 pos;
+    u32 code;
+    u32 low;
+    u32 range;
+} ArDec;
+
+typedef struct {
+    u16 freq;
+    u8 cnt;
+    u8 rate;
+} LapEntry;
+
+typedef struct {
+    LapEntry e[256];
+    ArDec *dec;
+} LapModel;
+
+typedef struct {
+    u32 bits;
+    u32 rate;
+    ArDec *dec;
+    u16 freq;
+} BitModel;
+
+typedef struct {
+    u8 *out;
+    u32 outlen;
+    u32 outpos;
+    int err;
+} SideOut;
+
+static void side_out_put(SideOut *o, u8 b)
+{
+    if (o->outpos < o->outlen) o->out[o->outpos] = b;
+    else o->err = 1;
+    o->outpos++;
+}
+
+static void side_out_bytes(SideOut *o, const u8 *p, u32 n)
+{
+    u32 i;
+    for (i = 0; i < n; ++i) side_out_put(o, p[i]);
+}
+
+static void side_out_spaces(SideOut *o, u32 n)
+{
+    while (n--) side_out_put(o, 32u);
+}
+
+static u8 ar_next(ArDec *d)
+{
+    if (d->pos < d->len) return d->data[d->pos++];
+    return 0;
+}
+
+static void ar_init(ArDec *d, const u8 *data, u32 len)
+{
+    int i;
+    d->data = data;
+    d->len = len;
+    d->pos = 0;
+    d->low = 0;
+    d->range = 0xFFFFFFFFu;
+    d->code = 0;
+    for (i = 0; i < 4; ++i)
+        d->code = (d->code << 8) | (u32)ar_next(d);
+}
+
+static int ar_bit(ArDec *d, u32 bits, u32 threshold)
+{
+    u32 unit = d->range >> bits;
+    u32 cut = threshold * unit;
+    int result;
+    if ((d->code - d->low) >= cut) {
+        d->low += cut;
+        d->range = unit * ((1u << bits) - threshold);
+        result = 1;
+    } else {
+        d->range = cut;
+        result = 0;
+    }
+    for (;;) {
+        if ((d->low ^ (d->low + d->range)) >= 0x1000000u) {
+            if (d->range >= 0x10000u) return result;
+            d->range = (u32)(u16)(0u - (u16)(d->low & 0xFFFFu));
+        }
+        d->code = (d->code << 8) | (u32)ar_next(d);
+        d->low <<= 8;
+        d->range <<= 8;
+    }
+}
+
+static void lap_init(LapModel *m, ArDec *dec)
+{
+    int i;
+    m->dec = dec;
+    for (i = 0; i < 256; ++i) {
+        m->e[i].freq = 2048u;
+        m->e[i].cnt = 2u;
+        m->e[i].rate = 2u;
+    }
+}
+
+static void lap_update_zero(LapEntry *e)
+{
+    u32 f = e->freq;
+    u8 r = e->rate;
+    e->freq = (u16)(f + ((4096u - f) >> r));
+    if (r < 8u) {
+        if (e->cnt == 1u) {
+            e->rate = (u8)(r + 1u);
+            e->cnt = (u8)(3u << r);
+        } else {
+            e->cnt--;
+        }
+    }
+}
+
+static void lap_update_one(LapEntry *e)
+{
+    u32 f = e->freq;
+    u8 r = e->rate;
+    e->freq = (u16)(f - (f >> r));
+    if (r < 8u) {
+        if (e->cnt == 1u) {
+            e->rate = (u8)(r + 1u);
+            e->cnt = (u8)(3u << r);
+        } else {
+            e->cnt--;
+        }
+    }
+}
+
+static int lap_decode(LapModel *m)
+{
+    u32 v2 = 0;
+    while (!ar_bit(m->dec, 12u, (u32)m->e[v2].freq)) {
+        lap_update_zero(&m->e[v2]);
+        ++v2;
+        if (v2 >= 256u) return -1;
+    }
+    lap_update_one(&m->e[v2]);
+    return (int)v2;
+}
+
+static void bitm_init(BitModel *m, ArDec *dec)
+{
+    m->bits = 12u;
+    m->rate = 5u;
+    m->dec = dec;
+    m->freq = 2048u;
+}
+
+static int bitm_decode(BitModel *m)
+{
+    int r = ar_bit(m->dec, m->bits, (u32)m->freq);
+    if (r)
+        m->freq = (u16)((u32)m->freq - ((u32)m->freq >> m->rate));
+    else
+        m->freq = (u16)((u32)m->freq
+                        + (((1u << m->bits) - (u32)m->freq) >> m->rate));
+    return r;
+}
+
+static int side_read_byte(SideStream *s)
+{
+    if (s->pos < s->len) return (int)s->data[s->pos++];
+    return -1;
+}
+
+static int side_decode_fragment(Txt *txt, Ppm *main, SideOut *ob,
+                                const TextFrag *frag,
+                                SideStream *sa, u32 *sa_base,
+                                SideStream *sb, u32 *sb_base)
+{
+    u8 Block[256];
+    u32 hist[513];
+    u32 v109 = frag->f10;
+    u32 v105 = 67u;
+    u32 v85 = 0u;
+    u32 v91 = 0u;
+    u32 v110 = 0u;
+    u32 j = 0u;
+    int v88 = 1;
+    ArDec ad;
+    LapModel m107, m106;
+    BitModel bm;
+    u32 k;
+
+    memset(hist, 0, sizeof(hist));
+    ar_init(&ad, frag->side, frag->side_len);
+    lap_init(&m107, &ad);
+    lap_init(&m106, &ad);
+    bitm_init(&bm, &ad);
+    sa->pos = *sa_base;
+    sb->pos = *sb_base;
+
+    while (1) {
+        u32 v27;
+        for (; v85 < 256u; ++v85) {
+            int c;
+            if (v91 >= v109) break;
+            ++v91;
+            c = text_next(txt, main);
+            if (c < 0) return 0;
+            Block[v85] = (u8)c;
+        }
+        v27 = 0;
+        j = 0;
+        if (v85) {
+            do {
+                if (Block[v27] == 10u) break;
+                ++v27;
+            } while (v27 < v85);
+            j = v27;
+        }
+        if (v27 == v85 && v85 < v105) {
+            if (sb->pos < *sb_base + (u32)frag->fc) {
+                int b = side_read_byte(sb);
+                if (b > 0) side_out_spaces(ob, (u32)b);
+            }
+            side_out_bytes(ob, Block, v85);
+            (void)text_next(txt, main);
+            *sa_base += (u32)frag->f8;
+            *sb_base += (u32)frag->fc;
+            return !ob->err;
+        }
+        if (v27 < v105 && Block[v27] == 10u) {
+            u32 v28 = 0;
+            int at_line_start = 0;
+            if (v27) {
+                while (Block[v28] == 32u) {
+                    ++v28;
+                    if (v28 >= j) { at_line_start = 1; break; }
+                }
+                if (!at_line_start && v110 >= 10u) {
+                    int b = side_read_byte(sb);
+                    if (b > 0) side_out_spaces(ob, (u32)b);
+                }
+            }
+            side_out_bytes(ob, Block, j);
+            if (v85 < j + 1u) return 0;
+            v85 = v85 - j - 1u;
+            memmove(Block, Block + j + 1u, (size_t)v85);
+        } else {
+            int v32 = lap_decode(&m107);
+            int v87;
+            u32 v43;
+            if (v32 < 0) return 0;
+            if (v32 > 0 && bitm_decode(&bm)) v32 = -v32;
+            if (v32 == 2) {
+                if (v110 >= 10u) {
+                    int b = side_read_byte(sb);
+                    if (b > 0) side_out_spaces(ob, (u32)b);
+                }
+                {
+                    u32 v37 = 0;
+                    j = 0;
+                    if (v85) {
+                        do {
+                            if (Block[v37] == 10u) break;
+                            side_out_put(ob, Block[v37]);
+                            ++v37;
+                        } while (v37 < v85);
+                        j = v37;
+                    }
+                }
+                if (v91 >= v109) {
+LABEL72:
+                    if (v91 == v109) goto LABEL163;
+                } else {
+                    for (;;) {
+                        int c = text_next(txt, main);
+                        ++v91;
+                        if (c < 0) return 0;
+                        if (c == 10) break;
+                        side_out_put(ob, (u8)c);
+                        if (v91 >= v109) goto LABEL72;
+                    }
+                }
+                v85 = 0u;
+                goto LABEL75;
+            }
+            v87 = lap_decode(&m106);
+            if (v87 < 0) return 0;
+            v43 = v105;
+            if (v32 >= 0) {
+                int v46;
+                if (v105 >= v85) v43 = v85 - 1u;
+                while (v43) {
+                    u8 v45 = Block[v43];
+                    if (v45 == 32u || v45 == 10u) break;
+                    --v43;
+                }
+                v46 = 0;
+                for (;;) {
+                    u8 v47 = Block[v43];
+                    if (v47 == 32u || v47 == 10u) {
+                        v46 = 0;
+                    } else if (!v46) {
+                        if (!v32) {
+                            ++v43;
+                            goto LABEL114;
+                        }
+                        --v32;
+                        v46 = 1;
+                    }
+                    if (v43) {
+                        --v43;
+                        if (v32 >= 0) continue;
+                    }
+                    goto LABEL114;
+                }
+            } else {
+                int v49;
+                if (v105 >= v85) v43 = v85 - 1u;
+                {
+                    u8 v48 = Block[v43];
+                    v49 = (v48 != 32u && v48 != 10u);
+                }
+                ++v43;
+                if (v43 < v85) {
+                    do {
+                        u8 v50;
+                        if (v32 > 0) break;
+                        v50 = Block[v43];
+                        if (v50 == 32u || v50 == 10u) {
+                            if (v49) {
+                                ++v32;
+                                if (!v32) break;
+                                v49 = 0;
+                            }
+                        } else {
+                            v49 = 1;
+                        }
+                        ++v43;
+                    } while (v43 < v85);
+                }
+            }
+LABEL114:
+            {
+                u32 v51 = (u32)v87 + v43;
+                u32 v52 = 0;
+                j = v51;
+                for (; v52 < v91; ++v52) {
+                    if (v52 >= 256u) break;
+                    if (Block[v52] != 32u) break;
+                }
+                if (v52 < v51 && v110 >= 10u) {
+                    int b = side_read_byte(sb);
+                    if (b > 0) side_out_spaces(ob, (u32)b);
+                }
+                if (j > v85) return 0;
+                side_out_bytes(ob, Block, j);
+                if (v85 < j + 1u) {
+                    v85 = 0u;
+                    goto LABEL75;
+                }
+                v85 = v85 - j - 1u;
+                memmove(Block, Block + j + 1u, (size_t)v85);
+            }
+        }
+LABEL75:
+        if (sa->pos < sa->len) {
+            u8 v41 = sa->data[sa->pos++];
+            if (v41 == '0') side_out_put(ob, 10u);
+            else if (v41 == '1') side_out_put(ob, 13u);
+            else if (v41 == '2') { side_out_put(ob, 10u); side_out_put(ob, 13u); }
+            else if (v41 == '3') { side_out_put(ob, 13u); side_out_put(ob, 10u); }
+            else v88 = 0;
+        } else {
+            v88 = 0;
+        }
+        {
+            u32 v55 = v105;
+            v110 = j;
+            if (j > v105 - 10u && j < 256u) {
+                u32 v56 = j;
+                u32 v57 = j + 1u;
+                u8 v58 = 0;
+                u32 v60, v61;
+                int small;
+                if (j + 1u < v85) {
+                    do {
+                        u8 v59 = Block[v57];
+                        if (v59 == 32u || v59 == 10u) {
+                            if (v58) break;
+                        } else {
+                            v58 = 1u;
+                        }
+                        ++v57;
+                    } while (v57 < v85);
+                    v56 = j;
+                }
+                for (; v57 >= v56; --v57) {
+                    if (v57 < 513u) ++hist[v57];
+                    if (v57 == 0) break;
+                }
+                v60 = 511u;
+                v61 = v55;
+                do {
+                    if (hist[v60] > hist[v61]) { v55 = v60; v61 = v60; }
+                    --v60;
+                } while (v60);
+                small = (hist[v55] <= 25u);
+                v105 = v55;
+                if (!small) {
+                    k = 0;
+                    while (k < v55) { hist[k] >>= 1; ++k; }
+                    hist[v55] = (hist[v55] + 1u) >> 1;
+                    for (k = v55 + 1u; k < 512u; ++k) hist[k] >>= 1;
+                }
+            }
+            if (!v88) goto LABEL163;
+        }
+        continue;
+LABEL163:
+        (void)text_next(txt, main);
+        *sa_base += (u32)frag->f8;
+        *sb_base += (u32)frag->fc;
+        return !ob->err;
+    }
+}
+
 int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
                          unsigned char *out, unsigned int outlen)
 {
@@ -1499,6 +2559,17 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
     Ppm main_dec;
     Txt txt;
     int main_ok = 0;
+    u8 custom[256];
+    u32 custom_count = 0;
+    PpmDict *dict = 0;
+    u8 *side_a = 0;
+    u8 *side_b = 0;
+    u32 side_a_len = 0;
+    u32 side_b_len = 0;
+    SideStream sa, sb;
+    SideOut ob;
+    u32 sa_base = 0;
+    u32 sb_base = 0;
 
     if (!payload || (!out && outlen != 0u) || len < 8u) return 0;
     if (!rd_u16(payload, len, &pos, &outer)) return 0;
@@ -1535,20 +2606,29 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
         }
     }
 
-    /* Optional custom character-set ranges (flags bit 8) */
+    /* Optional custom character-set ranges (flags bit 3) */
     if (flags & 8u) {
-        u32 cnt;
-        for (cnt = 0; cnt < 256u; ++cnt) {
-            u32 b1;
+        u32 iters = 0;
+        for (;;) {
+            u32 b1, b2;
+            if (iters++ >= 256u) goto fail;
             if (!rd_u8(payload, len, &pos, &b1)) goto fail;
-            if (b1) {
-                u32 b2;
-                if (!rd_u8(payload, len, &pos, &b2)) goto fail;
-                if (!b2) break;
+            if (b1 == 0) break;
+            if (!rd_u8(payload, len, &pos, &b2)) goto fail;
+            if (b2 == 0) {
+                u32 c;
+                for (c = b1; c < 256u && custom_count < 256u; ++c)
+                    custom[custom_count++] = (u8)c;
+                break;
+            }
+            {
+                u32 c;
+                for (c = b1; c < b2 && custom_count < 256u; ++c)
+                    custom[custom_count++] = (u8)c;
             }
         }
-        /* dictionary is not available in this standalone module */
-        if (frag_count == 0) { /* no-op */ }
+        dict = dict_get((int)outer - 2);
+        if (!dict) goto fail;
     }
 
     main_pos = pos;
@@ -1572,9 +2652,8 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
         if (!rd_u32(payload, len, &pos, &stream_count[0])) goto fail;
         if (!rd_u32(payload, len, &pos, &stream_count[1])) goto fail;
 
-        /* Each auxiliary stream creates a temporary PPMd decoder, reads
-           stream_count[] bytes, then is drained to EOF by its destructor.
-           The shared rkFileDataSource is advanced by the consumed byte count. */
+        /* Auxiliary PPMd streams: decompress their declared payload bytes,
+           then drain to the stream EOF to find the main stream offset. */
         for (si = 0; si < 2u; ++si) {
             u32 cnt = stream_count[si];
             if (cnt) {
@@ -1583,26 +2662,23 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
                 u8 *tmp_out = 0;
                 if (!ppmd_init(&tmp, payload + pos, len - pos, mem_bytes, order))
                     goto fail;
-                if (si == 1u) {
-                    tmp_out = (u8 *)malloc((size_t)cnt);
-                    if (!tmp_out) { ppmd_free(&tmp); goto fail; }
-                }
+                tmp_out = (u8 *)malloc((size_t)cnt);
+                if (!tmp_out) { ppmd_free(&tmp); goto fail; }
                 for (k = 0; k < cnt; ++k) {
                     int c = decode_byte(&tmp);
-                    if (si == 1u) tmp_out[k] = (u8)(c < 0 ? 0 : c);
-                    if (c < 0) break;
+                    if (c < 0) { free(tmp_out); ppmd_free(&tmp); goto fail; }
+                    tmp_out[k] = (u8)c;
                 }
                 while (!tmp.eof) {
                     int c = decode_byte(&tmp);
                     if (c < 0) break;
                 }
                 if (tmp.src_pos > len - pos) {
-                    if (tmp_out) free(tmp_out);
-                    ppmd_free(&tmp);
-                    goto fail;
+                    free(tmp_out); ppmd_free(&tmp); goto fail;
                 }
                 pos += tmp.src_pos;
-                if (tmp_out) free(tmp_out);
+                if (si == 0) { side_a = tmp_out; side_a_len = cnt; }
+                else { side_b = tmp_out; side_b_len = cnt; }
                 ppmd_free(&tmp);
             }
         }
@@ -1614,28 +2690,118 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
         goto fail;
     main_ok = 1;
 
-    txt_init(&txt, (u8)flags);
-    if (frag_count) {
-        for (i = 0; i < frag_count; ++i)
-            txt.cls[frags[i].kind] = 2;
+    txt_init(&txt, (u8)flags, custom, custom_count, dict);
+
+    if ((flags & 1u) == 0) {
+        /* Raw text branch: text transform output maps directly to bytes. */
+        for (i = 0; i < outlen; ++i) {
+            int c = text_next(&txt, &main_dec);
+            if (c < 0) goto fail;
+            out[i] = (u8)c;
+        }
     } else {
-        txt.cls[0] = 2;
+        /* Complex text branch with side-channel formatting replay. */
+        sa.data = side_a; sa.len = side_a_len; sa.pos = 0;
+        sb.data = side_b; sb.len = side_b_len; sb.pos = 0;
+        ob.out = out; ob.outlen = outlen; ob.outpos = 0; ob.err = 0;
+        for (i = 0; i < frag_count; ++i) {
+            if (!frags[i].compressed) continue;
+            if (!side_decode_fragment(&txt, &main_dec, &ob, &frags[i],
+                                      &sa, &sa_base, &sb, &sb_base))
+                goto fail;
+            if (ob.outpos >= outlen) break;
+        }
+        if (ob.err || ob.outpos < outlen) goto fail;
     }
 
-    for (i = 0; i < outlen; ++i) {
-        int c = text_next(&txt, &main_dec);
-        if (c < 0) goto fail;
-        out[i] = (u8)c;
-    }
-
+    if (side_a) free(side_a);
+    if (side_b) free(side_b);
     ppmd_free(&main_dec);
     if (frags) free(frags);
     return 1;
 
 fail:
+    if (side_a) free(side_a);
+    if (side_b) free(side_b);
     if (main_ok) ppmd_free(&main_dec);
     if (frags) free(frags);
     return 0;
+}
+
+/* Generic driver for the legacy WinRK text wrapper: token bytes are pulled
+   lazily from getbyte(ctx), while fragment/side-channel framing is identical
+   to ppmd_text_decompress. */
+int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
+                          const unsigned char *custom, unsigned int custom_count,
+                          unsigned int frag_count,
+                          const unsigned char *kinds,
+                          const unsigned char *compressed,
+                          const unsigned int *f4, const unsigned int *f8,
+                          const unsigned int *fc, const unsigned int *f10,
+                          const unsigned char *const *sides,
+                          const unsigned char *side_a, unsigned int side_a_len,
+                          const unsigned char *side_b, unsigned int side_b_len,
+                          int (*getbyte)(void *), void *ctx,
+                          unsigned char *out, unsigned int outlen)
+{
+    TextFrag *frags = 0;
+    Ppm main_dec;
+    Txt txt;
+    PpmDict *dict = 0;
+    SideStream sa, sb;
+    SideOut ob;
+    u32 sa_base = 0, sb_base = 0;
+    u32 i;
+    int ok = 0;
+
+    if ((!out && outlen != 0u) || !getbyte) return 0;
+    if (frag_count > 4096u) return 0;
+    if (frag_count) {
+        frags = (TextFrag *)calloc((size_t)frag_count, sizeof(TextFrag));
+        if (!frags) return 0;
+        for (i = 0; i < frag_count; ++i) {
+            frags[i].kind = kinds ? kinds[i] : 0;
+            frags[i].compressed = compressed ? compressed[i] : 0;
+            frags[i].f4 = f4 ? f4[i] : 0;
+            frags[i].f8 = f8 ? f8[i] : 0;
+            frags[i].fc = fc ? fc[i] : 0;
+            frags[i].f10 = f10 ? f10[i] : 0;
+            frags[i].side = sides ? sides[i] : 0;
+            frags[i].side_len = frags[i].f4;
+        }
+    }
+    if (flags & 8u) {
+        dict = dict_get((int)outer - 2);
+        if (!dict) goto done;
+    }
+    memset(&main_dec, 0, sizeof(main_dec));
+    main_dec.raw_get = getbyte;
+    main_dec.raw_ctx = ctx;
+    txt_init(&txt, (u8)flags, custom, custom_count, dict);
+
+    if ((flags & 1u) == 0) {
+        for (i = 0; i < outlen; ++i) {
+            int c = text_next(&txt, &main_dec);
+            if (c < 0) goto done;
+            out[i] = (u8)c;
+        }
+    } else {
+        sa.data = side_a; sa.len = side_a_len; sa.pos = 0;
+        sb.data = side_b; sb.len = side_b_len; sb.pos = 0;
+        ob.out = out; ob.outlen = outlen; ob.outpos = 0; ob.err = 0;
+        for (i = 0; i < frag_count; ++i) {
+            if (!frags[i].compressed) continue;
+            if (!side_decode_fragment(&txt, &main_dec, &ob, &frags[i],
+                                      &sa, &sa_base, &sb, &sb_base))
+                goto done;
+            if (ob.outpos >= outlen) break;
+        }
+        if (ob.err || ob.outpos < outlen) goto done;
+    }
+    ok = 1;
+done:
+    if (frags) free(frags);
+    return ok;
 }
 
 /* ===================== PPMdJ encoder (literal/symbol-only) ===================== */
@@ -1676,7 +2842,7 @@ static void enc_normalize(PpmEnc *e)
     for (;;) {
         if (((e->low ^ (e->low + e->range)) >= 0x1000000u)) {
             if (e->range >= 0x8000u) break;
-            e->range = (-e->low) & 0x7FFFu;
+            e->range = (0u - e->low) & 0x7FFFu;
         }
         enc_put(e, (u8)(e->low >> 24));
         e->low <<= 8;
@@ -1950,6 +3116,204 @@ static int enc_byte(Ppm *s, PpmEnc *e, u8 sym)
     return 1;
 }
 
+typedef struct {
+    u8 cls[256];
+    u8 type[256];
+    u8 map[256];
+    u8 custom[256];
+    u32 custom_count;
+    PpmDict *dict;
+    u8 buf[256];
+    u32 word_count;
+    u8 overflow;
+    u8 last;
+    u8 flags;
+} EncTxt;
+
+static void enc_txt_init(EncTxt *t, u8 flags, const u8 *custom,
+                         u32 custom_count, PpmDict *dict)
+{
+    int c;
+    memset(t, 0, sizeof(*t));
+    t->flags = flags;
+    t->custom_count = custom_count;
+    t->dict = dict;
+    if (custom_count) memcpy(t->custom, custom, (size_t)custom_count);
+    for (c = 0; c < 256; ++c) {
+        int ty = 0;
+        if (c >= 'A' && c <= 'Z') ty = 2;
+        else if (c >= 'a' && c <= 'z') ty = 1;
+        t->type[c] = (u8)ty;
+        t->map[c] = (u8)c;
+        t->cls[c] = (u8)((c == 39 || ty > 0) ? 0 : 1);
+    }
+    for (c = 'A'; c <= 'Z'; ++c) t->map[c] = (u8)(c + 32);
+    for (c = 'a'; c <= 'z'; ++c) t->map[c] = (u8)(c - 32);
+    if (custom_count) {
+        u32 k;
+        for (k = 0; k < custom_count; ++k)
+            t->cls[custom[k]] = 2;
+    }
+}
+
+static int enc_txt_emit(EncTxt *t, Ppm *st, PpmEnc *e, u8 sym)
+{
+    (void)t;
+    if (enc_byte(st, e, sym)) return 1;
+    return 0;
+}
+
+static int enc_txt_flush_word(EncTxt *t, Ppm *st, PpmEnc *e, u8 a3)
+{
+    u32 v3 = t->word_count;
+    u32 v56 = 0, v54 = 0, i;
+    u8 ch;
+    DictEntry *de;
+
+    for (i = 0; i < v3; ++i) {
+        u8 ty = t->type[t->buf[i]];
+        if (ty == 2u) ++v56;
+        else if (ty == 1u) ++v54;
+    }
+    if (t->overflow
+        || (v56 > 0u && v54 > 0u
+            && (v56 != 1u || t->type[t->buf[0]] != 2u))) {
+        int mixed = 0;
+        for (i = 0; i < v3; ++i) {
+            u8 ty = t->type[t->buf[i]];
+            if (ty == 2u) {
+                if (!mixed) {
+                    if (!enc_txt_emit(t, st, e, 20u)) return 0;
+                    mixed = 1;
+                }
+                if (!enc_txt_emit(t, st, e, t->map[t->buf[i]])) return 0;
+            } else {
+                if (ty == 1u && mixed) {
+                    if (!enc_txt_emit(t, st, e, 20u)) return 0;
+                    mixed = 0;
+                }
+                if (!enc_txt_emit(t, st, e, t->buf[i])) return 0;
+            }
+        }
+    } else {
+        if (v3 == 1u) {
+            if (t->buf[0] == 'I') {
+                t->buf[0] = 'i';
+            } else if (t->buf[0] == 'i') {
+                if (!enc_txt_emit(t, st, e, 18u)) return 0;
+                if (t->flags & 4u) {
+                    if (!enc_txt_emit(t, st, e, 32u)) return 0;
+                }
+            } else {
+                goto LABEL34;
+            }
+        } else {
+LABEL34:
+            if (v54 || v56 <= 0u) {
+                u8 v18 = t->last;
+                if (v18 != '.' || v56) {
+                    if (v56 == 1u && t->type[t->buf[0]] == 2u) {
+                        if (v18 != '.') {
+                            if (!enc_txt_emit(t, st, e, 18u)) return 0;
+                            if (t->flags & 4u) {
+                                if (!enc_txt_emit(t, st, e, 32u)) return 0;
+                            }
+                        }
+                        t->buf[0] = t->map[t->buf[0]];
+                    }
+                } else if (t->type[t->buf[0]] == 1u) {
+                    if (!enc_txt_emit(t, st, e, 18u)) return 0;
+                    if (t->flags & 4u) {
+                        if (!enc_txt_emit(t, st, e, 32u)) return 0;
+                    }
+                }
+            } else {
+                if (!enc_txt_emit(t, st, e, 19u)) return 0;
+                if (t->flags & 4u) {
+                    if (!enc_txt_emit(t, st, e, 32u)) return 0;
+                }
+                for (i = 0; i < v3; ++i) {
+                    if (t->type[t->buf[i]] == 2u)
+                        t->buf[i] = t->map[t->buf[i]];
+                }
+            }
+        }
+        de = 0;
+        if ((t->flags & 8u) && t->dict && t->custom_count >= 128u)
+            de = dict_lookup(t->dict, t->buf, v3);
+        if (de) {
+            u32 rank = de->rank;
+            if (!enc_txt_emit(t, st, e, t->custom[de->cls])) return 0;
+            if (de->cls == 0u) {
+                if (rank >= 128u) return 0;
+                ch = t->custom[t->custom_count - 1u - rank];
+                if (!enc_txt_emit(t, st, e, ch)) return 0;
+            } else if (de->cls == 1u) {
+                if (rank >= 0x4000u) return 0;
+                ch = t->custom[t->custom_count - 1u - (rank >> 7)];
+                if (!enc_txt_emit(t, st, e, ch)) return 0;
+                ch = t->custom[t->custom_count - 1u - (rank & 0x7Fu)];
+                if (!enc_txt_emit(t, st, e, ch)) return 0;
+            } else {
+                if (rank >= 0x200000u) return 0;
+                ch = t->custom[t->custom_count - 1u - (rank >> 14)];
+                if (!enc_txt_emit(t, st, e, ch)) return 0;
+                ch = t->custom[t->custom_count - 1u - ((rank >> 7) & 0x7Fu)];
+                if (!enc_txt_emit(t, st, e, ch)) return 0;
+                ch = t->custom[t->custom_count - 1u - (rank & 0x7Fu)];
+                if (!enc_txt_emit(t, st, e, ch)) return 0;
+            }
+        } else {
+            for (i = 0; i < v3; ++i) {
+                if (!enc_txt_emit(t, st, e, t->buf[i])) return 0;
+            }
+        }
+    }
+
+    ch = t->buf[t->word_count - 1u];
+    if (ch != 32u && ch != 10u) t->last = ch;
+    if ((t->flags & 2u) && txt_isspace_punct((int)a3)) {
+        if (!enc_txt_emit(t, st, e, 32u)) return 0;
+    }
+    if (a3 != 32u && a3 != 10u) t->last = a3;
+    if (t->cls[a3] > 1u || a3 == 17u || a3 == 18u || a3 == 19u || a3 == 20u) {
+        if (!enc_txt_emit(t, st, e, 17u)) return 0;
+    }
+    if (!enc_txt_emit(t, st, e, a3)) return 0;
+    t->word_count = 0;
+    return 1;
+}
+
+static int enc_text_put(EncTxt *t, Ppm *st, PpmEnc *e, u8 a3)
+{
+    u32 v3 = t->word_count;
+    int wordch;
+    if (v3 >= 250u) t->overflow = 1;
+    wordch = (t->cls[a3] == 0u) && !(a3 == 39u && v3 == 0u);
+    if (t->overflow) {
+        if (wordch) goto LABEL15;
+    } else if (wordch) {
+        if (v3 >= 256u) return 0;
+        t->buf[v3] = a3;
+        t->word_count = v3 + 1u;
+        return 1;
+    }
+    t->overflow = 0;
+LABEL15:
+    if (v3) {
+        if (v3 > 256u) return 0;
+        return enc_txt_flush_word(t, st, e, a3);
+    }
+    if ((t->flags & 2u) && txt_isspace_punct((int)a3)) {
+        if (!enc_txt_emit(t, st, e, 32u)) return 0;
+    }
+    if (a3 != 32u && a3 != 10u) t->last = a3;
+    if (t->cls[a3] > 1u || a3 == 17u || a3 == 18u || a3 == 19u || a3 == 20u) {
+        if (!enc_txt_emit(t, st, e, 17u)) return 0;
+    }
+    return enc_txt_emit(t, st, e, a3);
+}
+
 static void wr8(u8 **p, u8 v) { *(*p)++ = v; }
 static void wr16le(u8 **p, u16 v) { *(*p)++ = (u8)v; *(*p)++ = (u8)(v >> 8); }
 static void wr32le(u8 **p, u32 v)
@@ -1963,10 +3327,16 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
 {
     Ppm st;
     PpmEnc enc;
+    EncTxt et;
+    PpmDict *dict;
+    u8 custom[128];
+    u8 flags;
+    u32 custom_count;
     u8 *payload = 0;
     u8 *wp;
     u32 i;
     u32 cap;
+    u32 stream_len;
     u32 mem_mb = 20u;
     int order = 12;
     u32 header16;
@@ -1974,6 +3344,15 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
     if (!outlen) return 0;
     *outlen = 0;
     if (!in && inlen != 0) return 0;
+
+    dict = dict_get(0);
+    flags = 0x02u;
+    custom_count = 0;
+    if (dict && dict->loaded) {
+        flags = 0x0Au; /* custom charset + dictionary, raw text branch */
+        custom_count = 128u;
+        for (i = 0; i < 128u; ++i) custom[i] = (u8)(0x80u + i);
+    }
 
     memset(&st, 0, sizeof(st));
     memset(&enc, 0, sizeof(enc));
@@ -1986,55 +3365,47 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
     enc.low = 0;
     enc.range = 0xFFFFFFFFu;
 
-    /* Encode as escaped literals: 0x11, byte.  The text layer expands each
-       pair back to the literal byte; flags bit 2 punctuation handling sees
-       the following 0x11 rather than punctuation. */
+    enc_txt_init(&et, flags, custom, custom_count, dict);
     for (i = 0; i < inlen; ++i) {
-        if (!enc_byte(&st, &enc, 0x11u) || !enc_byte(&st, &enc, in[i])) {
-            if (enc.buf) free(enc.buf);
-            ppmd_free(&st);
-            return 0;
-        }
+        if (!enc_text_put(&et, &st, &enc, in[i])) goto fail_state;
     }
-    if (!enc_byte(&st, &enc, 0x11u)) {
-        if (enc.buf) free(enc.buf);
-        ppmd_free(&st);
-        return 0;
-    }
+    /* WinRK's text compressors flush any trailing word with a newline;
+       the caller's outlen determines how many output bytes are consumed. */
+    if (!enc_text_put(&et, &st, &enc, 10u)) goto fail_state;
     enc_flush(&enc);
     ppmd_free(&st);
     if (enc.fail || !enc.buf || enc.len > 0xFFFFFFFFu - 64u) {
         if (enc.buf) free(enc.buf);
         return 0;
     }
+    stream_len = enc.len;
 
     header16 = (u32)((order - 1) << 10) | (mem_mb - 1u);
-    cap = enc.len + 64u;
+    cap = stream_len + 64u;
     payload = (u8 *)malloc((size_t)cap);
     if (!payload) { free(enc.buf); return 0; }
     wp = payload;
-    wr16le(&wp, 2u);                 /* outer block type 2 */
+    wr16le(&wp, 2u);                 /* outer block type 2 (English/text) */
     wr8(&wp, 14u);                   /* inner method 14 */
     wr16le(&wp, (u16)header16);      /* 20MB, order 12 -> 2c 13 */
-    wr8(&wp, 3u);                    /* flags: fragments + punctuation */
+    wr8(&wp, flags);
     wr32le(&wp, 1u);                 /* one fragment */
-    wr8(&wp, 0x80u);                 /* kind 0, compressed flag */
-    wr32le(&wp, 4u);                 /* fragment field +4 */
-    wr32le(&wp, 0u);                 /* fragment field +8 */
-    wr32le(&wp, 1u);                 /* fragment field +c */
-    wr32le(&wp, inlen);              /* fragment field +10: output size */
-    wr8(&wp, 0x1Fu);                 /* side-channel header copied from stream */
-    wr8(&wp, 0xFFu);
-    wr8(&wp, 0xF8u);
-    wr8(&wp, 0x00u);
-    wr32le(&wp, 0u);                 /* auxiliary stream count 1 */
-    wr32le(&wp, 0u);                 /* auxiliary stream count 2 */
-    if ((u32)(wp - payload) + enc.len > cap) {
+    wr8(&wp, 0x00u);                 /* kind 0, uncompressed fragment flag */
+    if (flags & 8u) {
+        wr8(&wp, 0x80u);
+        wr8(&wp, 0x00u);             /* charset range 0x80..0xff */
+    }
+    if ((u32)(wp - payload) + stream_len > cap) {
         free(payload); free(enc.buf); return 0;
     }
-    memcpy(wp, enc.buf, enc.len);
-    wp += enc.len;
+    memcpy(wp, enc.buf, stream_len);
+    wp += stream_len;
     *outlen = (unsigned int)(wp - payload);
     free(enc.buf);
     return payload;
+
+fail_state:
+    if (enc.buf) free(enc.buf);
+    ppmd_free(&st);
+    return 0;
 }

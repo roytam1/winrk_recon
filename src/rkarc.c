@@ -34,6 +34,27 @@ extern unsigned char *ppmd_text_compress(const unsigned char *in,
                                          unsigned int inlen, unsigned int *outlen);
 extern unsigned char *fast_compress(int method, const unsigned char *in,
                                     unsigned int inlen, unsigned int *outlen);
+extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
+                                 const unsigned char *custom,
+                                 unsigned int custom_count,
+                                 unsigned int frag_count,
+                                 const unsigned char *kinds,
+                                 const unsigned char *compressed,
+                                 const unsigned int *f4,
+                                 const unsigned int *f8,
+                                 const unsigned int *fc,
+                                 const unsigned int *f10,
+                                 const unsigned char *const *sides,
+                                 const unsigned char *side_a,
+                                 unsigned int side_a_len,
+                                 const unsigned char *side_b,
+                                 unsigned int side_b_len,
+                                 int (*getbyte)(void *), void *ctx,
+                                 unsigned char *out, unsigned int outlen);
+
+#include "rolzlegdec.h"
+#include "bslegdec.h"
+#include "ppmdlegdec.h"
 
 static void *xmalloc(size_t n)
 {
@@ -455,6 +476,34 @@ static U64 sec_var64(Sec *s)
     return v;
 }
 
+/* ---------------- legacy metadata reader ---------------- */
+typedef struct {
+    RolzLegDec *dec;
+    int err;
+} LegSec;
+
+static int leg_getc(LegSec *s)
+{
+    int c;
+    if (s->err) return 0;
+    c = rolzleg_decode_byte(s->dec);
+    if (c < 0) { s->err = 1; return 0; }
+    return c;
+}
+static U64 leg_be64(LegSec *s, u32 n)
+{
+    U64 v;
+    u32 i;
+    v.lo = 0;
+    v.hi = 0;
+    for (i = 0; i < n; i++) {
+        u32 c = (u32)leg_getc(s) & 0xFFu;
+        v.hi = (v.hi << 8) | (v.lo >> 24);
+        v.lo = (v.lo << 8) | c;
+    }
+    return v;
+}
+
 /* ---------------- archive structures ---------------- */
 typedef struct {
     char *name;
@@ -837,7 +886,7 @@ static int get_section_payload(const u8 *arc, u32 arclen, U64 off, const u8 **pp
     u32 o, len;
     if (off.hi != 0 || off.lo > arclen || arclen - off.lo < 9) return 0;
     o = off.lo;
-    if (arc[o] != expect) return 0;
+    if (arc[o] != expect && arc[o] != (u8)(expect - 0x20u)) return 0;
     len = get32le(arc + o + 1);
     if (len > arclen - o - 9) return 0;
     *pp = arc + o + 5;
@@ -862,6 +911,286 @@ static int mkdirs_for(char *fullpath)
     return 1;
 }
 
+/* ---------------- legacy WinRK 1.14 compression methods ---------------- */
+typedef struct {
+    int kind; /* 0 = ROLZ, 1 = PPMD/PPMZ, 3/4 = bitstream */
+    RolzLegDec *r;
+    bsleg_dec *b;
+    PpmdLegDec *p;
+} LegByteCtx;
+
+static int leg_src_get(void *ctx)
+{
+    LegByteCtx *c = (LegByteCtx*)ctx;
+    int v;
+    if (c->kind == 0) {
+        v = rolzleg_decode_byte(c->r);
+    } else if (c->kind == 1) {
+        v = ppmdleg_decode(c->p);
+    } else if (c->kind == 3 || c->kind == 4) {
+        v = bsleg_decode_byte(c->b);
+    } else {
+        return -1;
+    }
+    return v < 0 ? -1 : v;
+}
+
+static int leg_decode_one_stream(const u8 *src, u32 srclen, int method,
+                                 u32 model_size, int order, int variant,
+                                 int is_main, u8 *out, u32 outlen,
+                                 u32 *consumed)
+{
+    if (outlen == 0u) {
+        *consumed = 0;
+        return 1;
+    }
+    if (method == 0) {
+        RolzLegDec *r = rolzleg_open(src, srclen, model_size);
+        int ok;
+        if (!r) return 0;
+        ok = rolzleg_decode(r, out, outlen);
+        *consumed = rolzleg_input_consumed(r);
+        rolzleg_close(r);
+        return ok;
+    }
+    if (method == 1) {
+        PpmdLegDec *d;
+        u32 i;
+        int ok = 1;
+        d = ppmdleg_open(src, srclen, model_size, order,
+                         variant | (is_main ? 0x10 : 0));
+        if (!d) return 0;
+        for (i = 0; i < outlen; i++) {
+            int c = ppmdleg_decode(d);
+            if (c < 0) { ok = 0; break; }
+            out[i] = (u8)c;
+        }
+        *consumed = ppmdleg_consumed(d);
+        ppmdleg_close(d);
+        return ok;
+    }
+    if (method == 3 || method == 4) {
+        bsleg_dec *b = bsleg_open(src, srclen, order, method == 3);
+        u32 i;
+        int ok = 1;
+        if (!b) return 0;
+        for (i = 0; i < outlen; i++) {
+            int c = bsleg_decode_byte(b);
+            if (c < 0) { ok = 0; break; }
+            out[i] = (u8)c;
+        }
+        *consumed = bsleg_consumed(b);
+        bsleg_close(b);
+        return ok;
+    }
+    return 0;
+}
+
+static int decompress_legacy_generic(const u8 *p, u32 len, u8 *out, u32 outlen)
+{
+    int method;
+    u32 pos = 2;
+    u32 model_size = 0x200000u;
+    int order = 20;
+    int variant = 0;
+    u32 consumed = 0;
+    if (len < 3) return 0;
+    method = p[pos++];
+    if (method == 0) {
+        if (pos + 4u > len) return 0;
+        model_size = get32le(p + pos);
+        pos += 4u;
+    } else if (method == 1) {
+        u32 hf;
+        if (pos + 8u > len) return 0;
+        model_size = get32le(p + pos);
+        hf = get32le(p + pos + 4);
+        variant = (int)(hf & 0xFFFFu);
+        order = (int)((hf >> 16) & 0xFFFFu);
+        pos += 8u;
+    } else if (method == 3 || method == 4) {
+        if (pos + 1u > len) return 0;
+        order = p[pos++];
+    } else {
+        return 0;
+    }
+    if (!leg_decode_one_stream(p + pos, len - pos, method, model_size, order,
+                               variant, 1, out, outlen, &consumed))
+        return 0;
+    return 1;
+}
+
+static int decompress_legacy_text(const u8 *p, u32 len, u8 *out, u32 outlen)
+{
+    u32 outer, pos, flags, frag_count;
+    u32 model_size = 0x200000u;
+    int method, order = 20, variant = 0;
+    u8 custom[256];
+    u32 custom_count = 0;
+    u8 *kinds = 0, *comp = 0;
+    u32 *f4 = 0, *f8 = 0, *fc = 0, *f10 = 0;
+    const u8 **sides = 0;
+    u8 *side_a = 0, *side_b = 0;
+    u32 side_a_len = 0, side_b_len = 0;
+    LegByteCtx ctx;
+    int ok = 0;
+    u32 i, si;
+
+    if (len < 8u) return 0;
+    outer = (u32)p[0] | ((u32)p[1] << 8);
+    if (outer < 2u || outer > 4u) return 0;
+    pos = 2u;
+    method = p[pos++];
+    if (method == 0) {
+        if (pos + 4u > len) return 0;
+        model_size = get32le(p + pos);
+        pos += 4u;
+    } else if (method == 1) {
+        u32 hf;
+        if (pos + 8u > len) return 0;
+        model_size = get32le(p + pos);
+        hf = get32le(p + pos + 4);
+        variant = (int)(hf & 0xFFFFu);
+        order = (int)((hf >> 16) & 0xFFFFu);
+        pos += 8u;
+    } else if (method == 3 || method == 4) {
+        if (pos + 1u > len) return 0;
+        order = p[pos++];
+    } else {
+        return 0;
+    }
+    if (pos + 5u > len) return 0;
+    flags = p[pos++];
+    frag_count = get32le(p + pos);
+    pos += 4u;
+    if (frag_count > 4096u) return 0;
+
+    kinds = (u8*)xmalloc(frag_count ? frag_count : 1);
+    comp = (u8*)xmalloc(frag_count ? frag_count : 1);
+    f4 = (u32*)xmalloc(sizeof(u32) * (frag_count ? frag_count : 1));
+    f8 = (u32*)xmalloc(sizeof(u32) * (frag_count ? frag_count : 1));
+    fc = (u32*)xmalloc(sizeof(u32) * (frag_count ? frag_count : 1));
+    f10 = (u32*)xmalloc(sizeof(u32) * (frag_count ? frag_count : 1));
+    sides = (const u8**)xmalloc(sizeof(u8*) * (frag_count ? frag_count : 1));
+    if (frag_count) {
+        memset(kinds, 0, frag_count);
+        memset(comp, 0, frag_count);
+        memset(f4, 0, sizeof(u32) * frag_count);
+        memset(f8, 0, sizeof(u32) * frag_count);
+        memset(fc, 0, sizeof(u32) * frag_count);
+        memset(f10, 0, sizeof(u32) * frag_count);
+        memset(sides, 0, sizeof(u8*) * frag_count);
+    }
+
+    for (i = 0; i < frag_count; i++) {
+        u8 raw;
+        if (pos >= len) goto done;
+        raw = p[pos++];
+        kinds[i] = (u8)(raw & 0x7Fu);
+        comp[i] = (u8)((raw & 0x80u) ? 1u : 0u);
+    }
+    if (flags & 8u) {
+        u32 iters = 0;
+        for (;;) {
+            u8 b1, b2;
+            if (iters++ >= 256u || pos + 2u > len) goto done;
+            b1 = p[pos++];
+            if (b1 == 0) break;
+            b2 = p[pos++];
+            if (b2 == 0) {
+                u32 c;
+                for (c = b1; c < 256u && custom_count < 256u; ++c)
+                    custom[custom_count++] = (u8)c;
+                break;
+            }
+            {
+                u32 c;
+                for (c = b1; c < b2 && custom_count < 256u; ++c)
+                    custom[custom_count++] = (u8)c;
+            }
+        }
+    }
+    if (flags & 1u) {
+        u32 sc[2];
+        for (i = 0; i < frag_count; i++) {
+            if (comp[i]) {
+                if (pos + 16u > len) goto done;
+                f4[i] = get32le(p + pos);
+                f8[i] = get32le(p + pos + 4);
+                fc[i] = get32le(p + pos + 8);
+                f10[i] = get32le(p + pos + 12);
+                pos += 16u;
+                if (f4[i] > len - pos) goto done;
+                sides[i] = p + pos;
+                pos += f4[i];
+            }
+        }
+        if (pos + 8u > len) goto done;
+        sc[0] = get32le(p + pos);
+        sc[1] = get32le(p + pos + 4);
+        pos += 8u;
+        for (si = 0; si < 2u; si++) {
+            u32 cnt = sc[si];
+            u8 *tmp;
+            u32 used = 0;
+            if (!cnt) continue;
+            tmp = (u8*)xmalloc(cnt);
+            if (!leg_decode_one_stream(p + pos, len - pos, method,
+                                       model_size, order, variant, 0,
+                                       tmp, cnt, &used)) {
+                free(tmp);
+                goto done;
+            }
+            if (used > len - pos) { free(tmp); goto done; }
+            pos += used;
+            if (si == 0) { side_a = tmp; side_a_len = cnt; }
+            else { side_b = tmp; side_b_len = cnt; }
+        }
+    } else {
+        for (i = 0; i < frag_count; i++) {
+            if (comp[i]) {
+                if (pos + 16u > len) goto done;
+                f4[i] = get32le(p + pos);
+                f8[i] = get32le(p + pos + 4);
+                fc[i] = get32le(p + pos + 8);
+                f10[i] = get32le(p + pos + 12);
+                pos += 16u;
+                if (f4[i] > len - pos) goto done;
+                sides[i] = p + pos;
+                pos += f4[i];
+            }
+        }
+    }
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.kind = method;
+    if (method == 0) {
+        ctx.r = rolzleg_open(p + pos, len - pos, model_size);
+        if (!ctx.r) goto done;
+    } else if (method == 1) {
+        ctx.p = ppmdleg_open(p + pos, len - pos, model_size, order,
+                             variant | 0x10);
+        if (!ctx.p) goto done;
+    } else if (method == 3 || method == 4) {
+        ctx.b = bsleg_open(p + pos, len - pos, order, method == 3);
+        if (!ctx.b) goto done;
+    } else {
+        goto done;
+    }
+    ok = winrk_text_decode_raw(outer, flags, custom, custom_count,
+                               frag_count, kinds, comp, f4, f8, fc, f10, sides,
+                               side_a, side_a_len, side_b, side_b_len,
+                               leg_src_get, &ctx, out, outlen);
+    if (ctx.r) rolzleg_close(ctx.r);
+    if (ctx.p) ppmdleg_close(ctx.p);
+    if (ctx.b) bsleg_close(ctx.b);
+
+done:
+    free(kinds); free(comp); free(f4); free(f8); free(fc); free(f10);
+    free(sides); free(side_a); free(side_b);
+    return ok;
+}
+
 static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
                             u32 bidx, u8 *out, u32 outlen)
 {
@@ -883,11 +1212,17 @@ static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
         memcpy(out, p + 2, outlen);
         return 1;
     }
-    if (p[0] >= 2 && p[0] <= 4 && p[1] == 0)
-        return ppmd_text_decompress(p, len, out, outlen);
+    if (p[0] >= 2 && p[0] <= 4 && p[1] == 0) {
+        if (p[2] == 14)
+            return ppmd_text_decompress(p, len, out, outlen);
+        if (p[2] == 0 || p[2] == 1 || p[2] == 3 || p[2] == 4)
+            return decompress_legacy_text(p, len, out, outlen);
+    }
     if (p[0] == 1 && p[1] == 0) {
         int method = p[2];
         u32 mem = get32le(p + 3);
+        if (method == 0 || method == 1 || method == 3 || method == 4)
+            return decompress_legacy_generic(p, len, out, outlen);
         if (method == 11) {
             u32 a5 = p[7];
             const u8 *cdata = p + 8;
@@ -945,6 +1280,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     u32 slen;
     Sec sec;
     int ok = 0;
+    int legacy_meta = 0;
 
     arc = read_whole_file(arcname, &arclen);
     if (!arc) { fprintf(stderr, "rkarc: cannot read '%s'\n", arcname); return 1; }
@@ -981,6 +1317,8 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     off_blocks = u64_add(get64le(arc + hdr + 48), base_off);
     total_size = get64le(arc + hdr + 60);
     (void)total_size;
+    if (off_blocks.hi != 0 || off_blocks.lo >= arclen) goto bad;
+    legacy_meta = (arc[off_blocks.lo] == 0xA2u);
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
     memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
@@ -991,6 +1329,40 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
 
     /* files section */
     if (!get_section_payload(arc, arclen, off_files, &sp, &slen, 0xC6)) goto bad;
+    if (legacy_meta) {
+        LegSec ls;
+        ls.dec = rolzleg_open(sp, slen, 0x200000u);
+        ls.err = 0;
+        if (!ls.dec) goto bad;
+        for (i = 0; i < nfiles; i++) {
+            MBuf nm;
+            int c;
+            u32 h, nsz;
+            U64 fsz;
+            mb_init(&nm);
+            for (;;) {
+                c = leg_getc(&ls);
+                if (ls.err) { mb_free(&nm); rolzleg_close(ls.dec); goto bad; }
+                if (c == 0) break;
+                mb_putc(&nm, c);
+                if (nm.len > 65535u) { mb_free(&nm); rolzleg_close(ls.dec); goto bad; }
+            }
+            mb_putc(&nm, 0);
+            files[i].name = (char*)nm.p;
+            h = (u32)leg_getc(&ls);
+            nsz = (h & 7u) + 1u;
+            fsz = leg_be64(&ls, nsz);
+            files[i].size = fsz;
+            {
+                int k;
+                for (k = 0; k < 12; k++) (void)leg_getc(&ls);
+                files[i].attr = (u32)leg_getc(&ls) & 0xFFu;
+            }
+            memset(files[i].t4, 0, 4);
+            if (ls.err) { rolzleg_close(ls.dec); goto bad; }
+        }
+        rolzleg_close(ls.dec);
+    } else {
     sec.dec = rc_dec_open(sp, slen, 0x400000, 0, 8, 1);
     sec.err = 0;
     for (i = 0; i < nfiles; i++) {
@@ -1011,9 +1383,45 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     for (i = 0; i < nfiles; i++) files[i].size = sec_var64(&sec);
     rc_dec_close(sec.dec);
     if (sec.err) goto bad;
+    }
 
     /* fragments section */
     if (!get_section_payload(arc, arclen, off_frags, &sp, &slen, 0xC4)) goto bad;
+    if (legacy_meta) {
+        LegSec ls;
+        ls.dec = rolzleg_open(sp, slen, 0x200000u);
+        ls.err = 0;
+        if (!ls.dec) goto bad;
+        for (i = 0; i < nfrags; i++) {
+            u32 h1, h2, n0, n16, n24, n4, n8;
+            U64 f0, q16, q24, f4, q8, crc;
+            h1 = (u32)leg_getc(&ls);
+            n0 = (h1 & 3u) + 1u;
+            n16 = ((h1 >> 2) & 7u) + 1u;
+            n24 = ((h1 >> 5) & 7u) + 1u;
+            f0 = leg_be64(&ls, n0);
+            q16 = leg_be64(&ls, n16);
+            q24 = leg_be64(&ls, n24);
+            h2 = (u32)leg_getc(&ls);
+            n4 = (h2 & 3u) + 1u;
+            n8 = ((h2 >> 2) & 7u) + 1u;
+            f4 = leg_be64(&ls, n4);
+            q8 = leg_be64(&ls, n8);
+            crc = leg_be64(&ls, 4);
+            if (ls.err) { rolzleg_close(ls.dec); goto bad; }
+            frags[i].block = f0.lo;
+            frags[i].file = f4.lo;
+            frags[i].start = q8;
+            frags[i].size = q16;
+            frags[i].field24 = q24;
+            frags[i].flags = (u8)(h2 & 0xE0u);
+            frags[i].crc = crc.lo;
+            if (frags[i].block >= nblocks || frags[i].file >= nfiles) {
+                rolzleg_close(ls.dec); goto bad;
+            }
+        }
+        rolzleg_close(ls.dec);
+    } else {
     sec.dec = rc_dec_open(sp, slen, 0x400000, 0, 8, 1);
     sec.err = 0;
     {
@@ -1069,15 +1477,34 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     }
     rc_dec_close(sec.dec);
     if (sec.err) goto bad;
+    }
 
     /* blocks section */
     if (!get_section_payload(arc, arclen, off_blocks, &sp, &slen, 0xC2)) goto bad;
+    if (legacy_meta) {
+        LegSec ls;
+        ls.dec = rolzleg_open(sp, slen, 0x200000u);
+        ls.err = 0;
+        if (!ls.dec) goto bad;
+        for (i = 0; i < nblocks; i++) {
+            u32 h = (u32)leg_getc(&ls);
+            u32 nf0 = (h & 3u) + 1u;
+            u32 noff = ((h >> 2) & 7u) + 1u;
+            U64 f0 = leg_be64(&ls, nf0);
+            U64 off = leg_be64(&ls, noff);
+            if (ls.err) { rolzleg_close(ls.dec); goto bad; }
+            blks[i].field0 = f0.lo;
+            blks[i].offset = u64_add(off, base_off);
+        }
+        rolzleg_close(ls.dec);
+    } else {
     sec.dec = rc_dec_open(sp, slen, 0x400000, 0, 8, 1);
     sec.err = 0;
     for (i = 0; i < nblocks; i++) blks[i].field0 = sec_var32(&sec);
     for (i = 0; i < nblocks; i++) blks[i].offset = u64_add(sec_var64(&sec), base_off);
     rc_dec_close(sec.dec);
     if (sec.err) goto bad;
+    }
 
     if (listonly) {
         for (i = 0; i < nfiles; i++) {
@@ -1133,7 +1560,8 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
                 RkCrc crc;
                 crc_init(&crc);
                 crc_update(&crc, blockdata + slice_off, frags[j].size.lo);
-                if (!u64_is_zero(frags[j].size) && crc_final(&crc) != frags[j].crc) {
+                if (!u64_is_zero(frags[j].size) && frags[j].crc != 0u &&
+                    crc_final(&crc) != frags[j].crc) {
                     fprintf(stderr, "rkarc: warning: CRC mismatch for '%s'\n", nm);
                 }
             }

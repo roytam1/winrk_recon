@@ -57,30 +57,37 @@ rkarc extract setup.exe out
 * File payloads created by `rkarc` are stored (`0x00` method) by default and
   can be compressed with `-m` using the WinRK codecs below; created archives
   are readable by the original WinRK and by this tool.
+* Legacy WinRK 1.14 archives are also readable: markers
+  `0xA2`/`0xA4`/`0xA6` with big-endian field metadata and legacy codecs
+  (ROLZ method 0, PPMD/PPMZ method 1, BitStream LSB/MSB methods 3/4).
+  The legacy samples in `testdata/legacy_*.rk` verify these paths.
 * Compression and decompression support the standard WinRK archive codecs:
   - stored blocks (method 0, default),
   - PWCM (method 5) in `src/pwcmdec.c` - real context-mixing encoder,
   - FPW1-FPW4 (methods 6-9) in `src/fpwdec.c` - LZ/context encoder with
-    match finder,
+    cost-optimal parser and ROLZ match finder,
   - Fast mode 0 / ROLZ2 (method 11) in `src/fastdec.c` / `src/fastenc.c` - real
-    match-finding Fast encoder,
+    match-finding Fast encoder with cost-optimal parsing,
   - LZ77 / Fast without history hash (method 12) - real LZ/hash-chain
     encoder,
-  - PPMdJ with the WinRK text-block wrapper (method 14, outer block types
-    2/3/4) in `src/ppmdjdec.c` - adaptive PPM model encoder,
+  - PPMdJ with the WinRK text-block wrapper, external `.rkdict` dictionaries,
+    custom charset parsing and side-channel text formatting (method 14,
+    outer block types 2/3/4) in `src/ppmdjdec.c` - adaptive PPM model encoder,
   - Fast mode 1 / ROLZ3 (method 15, including the secondary context model
-    reconstructed from `rk_english.sfx`) - real match-finding encoder.
+    reconstructed from `rk_english.sfx`) - real match-finding encoder,
+  - legacy WinRK 1.14 ROLZ (`src/rolzlegdec.c`), BitStream LSB/MSB
+    (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) decoders for
+    reading old archives.
 * Creation method selector:
   `rkarc create [-m <method>] <archive.rk> <file>...`
   Methods: `store`/`0`, `pwcm`/`5`, `fpw1`..`fpw4`/`6`..`9`, `fast`/`rolz2`/`11`,
   `lz77`/`12`, `ppmd`/`ppmdj`/`14`, `rolz3`/`fast15`/`15`. The same `-m`
   option works with `create-sfx`.
 * Sample archives for the codecs are in `testdata/` and are verified by
-  extracting them and comparing against `testdata/wrtest.bin` /
-  `testdata/wrtest.txt`.
+  extracting them and comparing against `testdata/wrtest.bin`,
+  `testdata/wrtest.txt`, and `testdata/dicttest.txt`.
 * Limitations: encrypted archives, multi-volume archives, and codecs/handlers
   not used by the standard WinRK profiles (BZip2/ZIP and other legacy external
-  handlers) are not implemented.  The text/PPMdJ wrapper handles normal
-  single-fragment text blocks without external `.rkdict` dictionaries or
-  custom charsets.
+  handlers) are not implemented. Legacy archive extraction is supported;
+  archive creation continues to use the modern WinRK v2 container and codecs.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).
