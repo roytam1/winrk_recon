@@ -9,5 +9,8 @@ all: rkarc.exe
 rkarc.exe: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) -o rkarc.exe $(SRCS)
 
+test: rkarc.exe
+	python tests/test_rkarc.py
+
 clean:
 	cmd /C del /Q rkarc.exe src\*.o src\*.obj 2>NUL || exit /B 0

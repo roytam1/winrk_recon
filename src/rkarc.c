@@ -867,13 +867,22 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     for (i = 0; i < (u32)nfiles; i++) mb_putmem(&bfile, files[i].t4, 4);
     for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfile, files[i].size);
 
-    /* metadata sections */
-    off_blocks.lo = (u32)ftell(out) - base_offset.lo; off_blocks.hi = 0;
-    if (!write_section(out, 0xC2, &bblk, do_enc ? &cipher : 0)) { fclose(out); goto done; }
-    off_frags.lo = (u32)ftell(out) - base_offset.lo; off_frags.hi = 0;
-    if (!write_section(out, 0xC4, &bfrag, do_enc ? &cipher : 0)) { fclose(out); goto done; }
-    off_files.lo = (u32)ftell(out) - base_offset.lo; off_files.hi = 0;
-    if (!write_section(out, 0xC6, &bfile, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+    if (nfiles == 0) cd_flags = do_enc ? 1u : 0u;
+
+    /* metadata sections (empty archives have zero offsets/no sections,
+     * matching WinRK's own empty archives) */
+    if (nfiles > 0) {
+        off_blocks.lo = (u32)ftell(out) - base_offset.lo; off_blocks.hi = 0;
+        if (!write_section(out, 0xC2, &bblk, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+        off_frags.lo = (u32)ftell(out) - base_offset.lo; off_frags.hi = 0;
+        if (!write_section(out, 0xC4, &bfrag, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+        off_files.lo = (u32)ftell(out) - base_offset.lo; off_files.hi = 0;
+        if (!write_section(out, 0xC6, &bfile, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+    } else {
+        off_blocks.lo = off_blocks.hi = 0;
+        off_frags.lo = off_frags.hi = 0;
+        off_files.lo = off_files.hi = 0;
+    }
 
     /* archive CD header */
     GetSystemTime(&now);
@@ -1822,15 +1831,154 @@ static int opt_take(int argc, char **argv, int *idx,
     return 0;
 }
 
+static int opt_take_long(int argc, char **argv, int *idx,
+                         const char *lg, const char **val)
+{
+    const char *a = argv[*idx];
+    size_t ll = strlen(lg);
+    if (strncmp(a, lg, ll) == 0) {
+        if (a[ll] == '=') {
+            *val = a + ll + 1;
+            (*idx)++;
+            return 1;
+        }
+        if (a[ll] == 0) {
+            if (*idx + 1 >= argc) return -1;
+            *val = argv[++(*idx)];
+            (*idx)++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static char *password_read_stream(FILE *in)
+{
+    MBuf mb;
+    int c;
+    mb_init(&mb);
+    while ((c = fgetc(in)) != EOF && c != '\n')
+        mb_putc(&mb, c);
+    if (mb.len && mb.p[mb.len - 1] == '\r')
+        mb.len--;
+    mb_putc(&mb, 0);
+    return (char*)mb.p;
+}
+
+static char *password_read_file(const char *path)
+{
+    FILE *f;
+    long n;
+    char *s;
+    size_t len;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    n = ftell(f);
+    if (n < 0 || n > 65535L) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    s = (char*)xmalloc((size_t)n + 1);
+    if (n && fread(s, 1, (size_t)n, f) != (size_t)n) {
+        free(s);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    s[n] = 0;
+    len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r'))
+        s[--len] = 0;
+    return s;
+}
+
+static char *password_prompt(void)
+{
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    int is_console = 0;
+    char *s;
+    if (GetConsoleMode(h, &mode)) {
+        is_console = 1;
+        SetConsoleMode(h, mode & ~(DWORD)ENABLE_ECHO_INPUT);
+    }
+    fprintf(stderr, "Password: ");
+    fflush(stderr);
+    s = password_read_stream(stdin);
+    if (is_console) {
+        SetConsoleMode(h, mode);
+        fprintf(stderr, "\n");
+    }
+    return s;
+}
+
+/* Parse password options.  Returns 1 if consumed, 0 if not a password
+ * option, or -1 on error (message already printed). */
+static int password_option(int argc, char **argv, int *argi,
+                           const char **password, char **owned)
+{
+    const char *opt = argv[*argi];
+    const char *val = 0;
+    char *tmp = 0;
+    int r;
+    r = opt_take(argc, argv, argi, "-p", "--password", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
+        return -1;
+    }
+    if (r > 0) {
+        if (*owned) { free(*owned); *owned = 0; }
+        *password = val;
+        return 1;
+    }
+    r = opt_take_long(argc, argv, argi, "--password-env", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
+        return -1;
+    }
+    if (r > 0) {
+        const char *ev = getenv(val);
+        if (!ev) {
+            fprintf(stderr, "rkarc: environment variable '%s' is not set\n", val);
+            return -1;
+        }
+        tmp = xstrdup(ev);
+    } else {
+        r = opt_take_long(argc, argv, argi, "--password-file", &val);
+        if (r < 0) {
+            fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
+            return -1;
+        }
+        if (r > 0) {
+            tmp = password_read_file(val);
+            if (!tmp) {
+                fprintf(stderr, "rkarc: cannot read password file '%s'\n", val);
+                return -1;
+            }
+        } else if (!strcmp(opt, "--password-stdin")) {
+            (*argi)++;
+            tmp = password_read_stream(stdin);
+        } else if (!strcmp(opt, "--password-prompt")) {
+            (*argi)++;
+            tmp = password_prompt();
+        } else {
+            return 0;
+        }
+    }
+    if (*owned) free(*owned);
+    *owned = tmp;
+    *password = tmp;
+    return 1;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
         "WinRK archive tool (rkarc)\n"
         "Usage:\n"
-        "  rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> <file>...\n"
+        "  rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]\n"
         "                                        create a WinRK v2 archive\n");
     fprintf(stderr,
-        "  rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> <file>...\n"
+        "  rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> [<file>...]\n"
         "                                        create a self-extracting archive\n");
     fprintf(stderr,
         "  rkarc extract [-p <password>] <archive.rk> [dir]\n"
@@ -1845,7 +1993,9 @@ static void usage(void)
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
     fprintf(stderr,
         "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
-        "         -m/--method <method>; attached forms (-pPW, --password=PW) work too\n");
+        "         -m/--method <method>; attached forms (-pPW, --password=PW) work too\n"
+        "Password sources: -p/--password <pw>, --password-env <var>,\n"
+        "         --password-file <file>, --password-stdin, --password-prompt\n");
 }
 
 int main(int argc, char **argv)
@@ -1859,11 +2009,15 @@ int main(int argc, char **argv)
         int method = 0;
         int enc_method = 0;
         const char *password = 0;
+        char *password_owned = 0;
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
             if (!strcmp(a, "--")) { argi++; break; }
             if (a[0] != '-' || !a[1]) break;
+            r = password_option(argc, argv, &argi, &password, &password_owned);
+            if (r < 0) return 1;
+            if (r > 0) continue;
             r = opt_take(argc, argv, &argi, "-m", "--method", &val);
             if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
             if (r > 0) {
@@ -1879,34 +2033,36 @@ int main(int argc, char **argv)
                 if (enc_method < 0) { fprintf(stderr, "rkarc: unknown cipher '%s'\n", val); return 1; }
                 continue;
             }
-            r = opt_take(argc, argv, &argi, "-p", "--password", &val);
-            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
-            if (r > 0) { password = val; continue; }
             fprintf(stderr, "rkarc: unknown option '%s'\n", a);
             return 1;
         }
-        if (argc - argi < 2) {
-            if (argc - argi == 1) fprintf(stderr, "rkarc: no input files\n");
-            else usage();
-            return 1;
-        }
+        if (argc - argi < 1) { usage(); return 1; }
         if (password && !enc_method) {
             fprintf(stderr, "rkarc: --password requires --encrypt <cipher>\n");
+            free(password_owned);
             return 1;
         }
-        return cmd_create(argv[argi], 0, method, enc_method, password,
-                          argc - argi - 1, argv + argi + 1);
+        {
+            int rc = cmd_create(argv[argi], 0, method, enc_method, password,
+                                argc - argi - 1, argv + argi + 1);
+            free(password_owned);
+            return rc;
+        }
     }
     if (!strcmp(cmd, "create-sfx") || !strcmp(cmd, "sfx")) {
         int argi = 2;
         int method = 0;
         int enc_method = 0;
         const char *password = 0;
+        char *password_owned = 0;
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
             if (!strcmp(a, "--")) { argi++; break; }
             if (a[0] != '-' || !a[1]) break;
+            r = password_option(argc, argv, &argi, &password, &password_owned);
+            if (r < 0) return 1;
+            if (r > 0) continue;
             r = opt_take(argc, argv, &argi, "-m", "--method", &val);
             if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
             if (r > 0) {
@@ -1922,19 +2078,21 @@ int main(int argc, char **argv)
                 if (enc_method < 0) { fprintf(stderr, "rkarc: unknown cipher '%s'\n", val); return 1; }
                 continue;
             }
-            r = opt_take(argc, argv, &argi, "-p", "--password", &val);
-            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
-            if (r > 0) { password = val; continue; }
             fprintf(stderr, "rkarc: unknown option '%s'\n", a);
             return 1;
         }
-        if (argc - argi < 3) { usage(); return 1; }
+        if (argc - argi < 2) { usage(); return 1; }
         if (password && !enc_method) {
             fprintf(stderr, "rkarc: --password requires --encrypt <cipher>\n");
+            free(password_owned);
             return 1;
         }
-        return cmd_create(argv[argi], argv[argi + 1], method, enc_method,
-                          password, argc - argi - 2, argv + argi + 2);
+        {
+            int rc = cmd_create(argv[argi], argv[argi + 1], method, enc_method,
+                                password, argc - argi - 2, argv + argi + 2);
+            free(password_owned);
+            return rc;
+        }
     }
     if (!strcmp(cmd, "extract") || !strcmp(cmd, "x") || !strcmp(cmd, "unpack") ||
         !strcmp(cmd, "list") || !strcmp(cmd, "l") || !strcmp(cmd, "t") || !strcmp(cmd, "test")) {
@@ -1945,6 +2103,7 @@ int main(int argc, char **argv)
         const char *arcname = 0;
         const char *dest = ".";
         const char *password = 0;
+        char *password_owned = 0;
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
@@ -1953,28 +2112,33 @@ int main(int argc, char **argv)
                 while (argi < argc) {
                     if (npos == 0) arcname = argv[argi];
                     else if (npos == 1) dest = argv[argi];
-                    else { fprintf(stderr, "rkarc: too many arguments\n"); return 1; }
+                    else { fprintf(stderr, "rkarc: too many arguments\n"); free(password_owned); return 1; }
                     npos++;
                     argi++;
                 }
                 break;
             }
             if (a[0] == '-' && a[1]) {
-                r = opt_take(argc, argv, &argi, "-p", "--password", &val);
-                if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
-                if (r > 0) { password = val; continue; }
+                r = password_option(argc, argv, &argi, &password, &password_owned);
+                if (r < 0) return 1;
+                if (r > 0) continue;
                 fprintf(stderr, "rkarc: unknown option '%s'\n", a);
+                free(password_owned);
                 return 1;
             }
             if (npos == 0) arcname = a;
             else if (npos == 1) dest = a;
-            else { fprintf(stderr, "rkarc: too many arguments\n"); return 1; }
+            else { fprintf(stderr, "rkarc: too many arguments\n"); free(password_owned); return 1; }
             npos++;
             argi++;
         }
-        if (!arcname) { usage(); return 1; }
-        if (listonly && npos > 1) { fprintf(stderr, "rkarc: too many arguments\n"); return 1; }
-        return cmd_extract_or_list(arcname, dest, listonly, password);
+        if (!arcname) { usage(); free(password_owned); return 1; }
+        if (listonly && npos > 1) { fprintf(stderr, "rkarc: too many arguments\n"); free(password_owned); return 1; }
+        {
+            int rc = cmd_extract_or_list(arcname, dest, listonly, password);
+            free(password_owned);
+            return rc;
+        }
     }
     usage();
     return 1;

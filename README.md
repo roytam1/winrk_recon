@@ -23,11 +23,17 @@ build_msvc6.bat
 
 The result is `rkarc.exe`.  The sources are plain C89 (no C99/GNU extensions).
 
+Run the regression suite with:
+
+```
+mingw32-make test
+```
+
 ## Usage
 
 ```
-rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> <file>...
-rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> <file>...
+rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]
+rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> [<file>...]
 rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
 rkarc list [-p <password>] <archive.rk|archive.exe>
 ```
@@ -37,6 +43,10 @@ for extract; `l`, `t`, `test` for list.
 
 Options may use `--method`, `--encrypt`/`--cipher`, and `--password`; attached
 forms such as `-ppassword`, `--password=password` and `-eaes256` also work.
+Passwords can alternatively come from `--password-env <var>`,
+`--password-file <file>`, `--password-stdin`, or `--password-prompt`;
+the file/stdin forms take the first line and strip trailing CR/LF.  With
+`--password-prompt`, echo is disabled when reading from a console.
 
 Examples:
 
@@ -46,6 +56,8 @@ rkarc create -m 11 test.rk hello.txt data.bin
 rkarc create -m 11 -e twofish-256 -p secret enc.rk hello.txt
 rkarc list -p secret enc.rk
 rkarc extract -p secret enc.rk out
+set RK_PASS=secret
+rkarc create -e aes256 --password-env RK_PASS enc.rk hello.txt
 
 rkarc create-sfx setup.exe rk_english.sfx hello.txt data.bin
 rkarc extract setup.exe out
@@ -66,15 +78,22 @@ rkarc extract setup.exe out
   (ROLZ method 0, PPMD/PPMZ method 1, BitStream LSB/MSB methods 3/4).
   The legacy samples in `testdata/legacy_*.rk` verify these paths.
 * Archive encryption is supported for both formats:
-  - legacy WinRK 1.14 unsalted encryption is readable (`testdata/enc_*.rk`,
-    password `testpass`),
-  - current WinRK salted encryption is readable (including empty archives),
+  - legacy WinRK 1.14 unsalted encryption is readable (`testdata/enc_*.rk`),
+  - current WinRK salted encryption is readable (`testdata/enccur_*.rk`),
+  - encrypted empty archives are readable,
   - `rkarc create`/`create-sfx` with `-e <cipher> -p <password>` writes
-    modern WinRK v2 salted-encrypted archives using a random salt.
+    modern WinRK v2 salted-encrypted archives using a random salt; these
+    created encrypted archives were also verified by extracting them with
+    the original WinRK executable.
+  All encrypted test samples use password `testpass`.
   Ciphers: `square` (1), `rijndael-128`/`aes` (2), `rijndael-192` (3),
   `rijndael-256` (4), `twofish-128` (5), `twofish-192` (6), `twofish-256` (7).
   Encryption uses ECB with zero padding to 128-bit blocks; both KDFs and the
-  WinRK password verifier are implemented in `src/rkcrypt.c`.
+  WinRK password verifier are implemented in `src/rkcrypt.c`.  Command-line
+  and password-file strings are converted from the system ANSI code page to
+  UTF-16LE before hashing, matching Unicode passwords entered in WinRK on
+  Windows.  Empty archives can be created (zero input files), and both
+  unencrypted and encrypted SFX archives are supported.
 * Compression and decompression support the standard WinRK archive codecs:
   - stored blocks (method 0, default),
   - PWCM (method 5) in `src/pwcmdec.c` - real context-mixing encoder,
@@ -93,13 +112,15 @@ rkarc extract setup.exe out
     (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) decoders for
     reading old archives.
 * Creation method selector:
-  `rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> <file>...`
+  `rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]`
   Methods: `store`/`0`, `pwcm`/`5`, `fpw1`..`fpw4`/`6`..`9`, `fast`/`rolz2`/`11`,
   `lz77`/`12`, `ppmd`/`ppmdj`/`14`, `rolz3`/`fast15`/`15`. The same `-m`,
   `-e` and `-p` options work with `create-sfx`.
 * Sample archives for the codecs are in `testdata/` and are verified by
   extracting them and comparing against `testdata/wrtest.bin`,
-  `testdata/wrtest.txt`, and `testdata/dicttest.txt`.
+  `testdata/wrtest.txt`, and `testdata/dicttest.txt`. `tests/test_rkarc.py`
+  also covers encryption, cipher roundtrips, SFX, empty archives and
+  password-source options.
 * Limitations: multi-volume archives and codecs/handlers not used by the
   standard WinRK profiles (BZip2/ZIP and other legacy external handlers) are
   not implemented. Legacy archive extraction is supported; archive creation

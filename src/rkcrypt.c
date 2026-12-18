@@ -3,6 +3,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 #include "rkcrypt.h"
 
 typedef unsigned char u8;
@@ -251,17 +252,47 @@ static void sha256_bytes(const u8 *p, u32 n, u8 out[32])
 }
 
 /* ===================== password conversion ===================== */
-/* Convert command-line password (system multibyte) to UTF-16LE bytes.
- * Returns malloc'ed buffer or NULL on failure; *outlen receives byte count. */
+/* Convert command-line password (system ANSI multibyte) to UTF-16LE bytes.
+ * This matches the Unicode text entered in WinRK's password dialog on
+ * Windows.  Returns malloc'ed buffer or NULL on failure; *outlen receives
+ * the byte count excluding any NUL terminator. */
 static u8 *password_utf16(const char *password, u32 *outlen)
 {
-    u32 n = (u32)strlen(password);
-    u8 *buf = (u8 *)malloc((size_t)n * 2u + 2u);
+    int wlen;
+    WCHAR *w = 0;
+    u8 *buf;
+    u32 n;
     u32 i;
-    if (!buf) return 0;
-    for (i = 0; i < n; i++) {
-        buf[i * 2] = (u8)password[i];
-        buf[i * 2 + 1] = 0;
+    if (!password) return 0;
+    wlen = MultiByteToWideChar(CP_ACP, 0, password, -1, (LPWSTR)0, 0);
+    if (wlen > 0) {
+        w = (WCHAR *)malloc(sizeof(WCHAR) * (size_t)wlen);
+        if (!w) return 0;
+        if (MultiByteToWideChar(CP_ACP, 0, password, -1, w, wlen) <= 0) {
+            free(w);
+            w = 0;
+        }
+    }
+    if (w) {
+        n = (u32)(wlen - 1);
+        buf = (u8 *)malloc((size_t)n * 2u + 2u);
+        if (!buf) { free(w); return 0; }
+        for (i = 0; i < n; i++) {
+            unsigned int c = (unsigned int)w[i];
+            buf[i * 2] = (u8)(c & 0xFFu);
+            buf[i * 2 + 1] = (u8)((c >> 8) & 0xFFu);
+        }
+        free(w);
+    } else {
+        /* No conversion possible (empty environment/error): preserve the
+         * legacy byte-wise behavior rather than silently changing input. */
+        n = (u32)strlen(password);
+        buf = (u8 *)malloc((size_t)n * 2u + 2u);
+        if (!buf) return 0;
+        for (i = 0; i < n; i++) {
+            buf[i * 2] = (u8)password[i];
+            buf[i * 2 + 1] = 0;
+        }
     }
     buf[n * 2] = 0;
     buf[n * 2 + 1] = 0;

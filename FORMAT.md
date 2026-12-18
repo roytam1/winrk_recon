@@ -291,8 +291,9 @@ Cipher method IDs and key lengths (all have a 16-byte block size):
 ### Password conversion and key derivation
 
 The password is converted to little-endian UTF-16 (`UTF-16LE`) bytes without
-a terminator and hashed with SHA-256.  Then 20,000 further SHA-256 rounds are
-performed:
+a terminator and hashed with SHA-256.  On Windows the tool converts its
+system-ANSI command-line/file password string to UTF-16 before hashing.  Then
+20,000 further SHA-256 rounds are performed:
 
 - Legacy WinRK 1.14 (unsalted, method byte 1..7):
   `H = SHA256(UTF16LE(password))`; repeat 20000 times `H = SHA256(H)`.
@@ -447,7 +448,9 @@ modern WinRK v2 container/profile methods.
 
 ## 6. `rkarc` implementation notes
 
-- `src/rkarc.c`: container parsing/writing, metadata, CRC/SHA-1, CLI.
+- `src/rkarc.c`: container parsing/writing, metadata, CRC/SHA-1, CLI and
+  password-source options.
+- Regression tests: `tests/test_rkarc.py` (run with `mingw32-make test`).
 - `src/rkcrypt.c`: SHA-256/SHA-1, WinRK legacy/salted KDFs, password
   verifier, cipher dispatch and zero-padded ECB helpers.
 - `src/aes_cipher.c`: AES/Rijndael-128/192/256 block cipher.
@@ -469,5 +472,7 @@ modern WinRK v2 container/profile methods.
   `method14.rk`), legacy samples (`legacy_rolz.rk`, `legacy_ppmd.rk`,
   `legacy_ppmz.rk`, `legacy_bslsb.rk`, `legacy_bsmsb.rk`,
   `legacy_store.rk`), encrypted legacy samples (`enc_square.rk`,
-  `enc_rijndael*.rk`, `enc_twofish*.rk`, password `testpass`) and expected
-  raw files (`wrtest.bin`, `wrtest.txt`, `dicttest.txt`).
+  `enc_rijndael*.rk`, `enc_twofish*.rk`), encrypted current salted samples
+  (`enccur_square.rk`, `enccur_rijndael*.rk`, `enccur_twofish*.rk`), all
+  with password `testpass`, and expected raw files (`wrtest.bin`,
+  `wrtest.txt`, `dicttest.txt`).
