@@ -292,8 +292,10 @@ Cipher method IDs and key lengths (all have a 16-byte block size):
 
 The password is converted to little-endian UTF-16 (`UTF-16LE`) bytes without
 a terminator and hashed with SHA-256.  On Windows the tool converts its
-system-ANSI command-line/file password string to UTF-16 before hashing.  Then
-20,000 further SHA-256 rounds are performed:
+password string to UTF-16 before hashing: ANSI command-line/file input uses
+the system code page, while UTF-8 options, BOM-marked password files, and
+Unicode console prompts decode explicitly to UTF-16.  Then 20,000 further
+SHA-256 rounds are performed:
 
 - Legacy WinRK 1.14 (unsalted, method byte 1..7):
   `H = SHA256(UTF16LE(password))`; repeat 20000 times `H = SHA256(H)`.

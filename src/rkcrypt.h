@@ -51,6 +51,11 @@ void rk_kdf_legacy(int method, const char *password, unsigned char key[32]);
 void rk_kdf_salted(int method, const char *password,
                    const unsigned char *salt, unsigned int saltlen,
                    unsigned char key[32]);
+void rk_kdf_legacy_utf8(int method, const char *password_utf8,
+                        unsigned char key[32]);
+void rk_kdf_salted_utf8(int method, const char *password_utf8,
+                        const unsigned char *salt, unsigned int saltlen,
+                        unsigned char key[32]);
 
 /* WinRK's 20-byte archive key verifier: raw SHA-1(key) (state words in
  * little-endian order, as WinRK's SHA-1 stores them), then 10000 more

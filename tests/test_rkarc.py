@@ -274,6 +274,59 @@ def test_password_sources():
         res = run(["list", "--password-prompt", file_arc], input_text="testpass\n")
         check(res.returncode == 0, "password-prompt")
 
+        # Unicode password via UTF-8/UTF-16 BOM files and forced UTF-8 files.
+        uni = "caf\u00e9\u5bc6\u7801!?"
+        u8_bom = Path(td) / "pw_u8_bom.txt"
+        u8_bom.write_bytes(b"\xef\xbb\xbf" + uni.encode("utf-8") + b"\r\n")
+        u16le = Path(td) / "pw_u16le.txt"
+        u16le.write_bytes(
+            b"\xff\xfe" + uni.encode("utf-16-le") + "\r\n".encode("utf-16-le")
+        )
+        u16be = Path(td) / "pw_u16be.txt"
+        u16be.write_bytes(b"\xfe\xff" + uni.encode("utf-16-be"))
+        u8_nobom = Path(td) / "pw_u8_nobom.txt"
+        u8_nobom.write_bytes(uni.encode("utf-8"))
+        uni_arc = Path(td) / "uni.rk"
+        res = run(
+            ["create", "-m", "11", "-e", "aes256", "--password-file", u8_bom,
+             uni_arc, TESTDATA / "wrtest.txt"]
+        )
+        listed = run(["list", "--password-file", u16le, uni_arc])
+        out = Path(td) / "uniout"
+        ext = run(["extract", "--password-file", u16be, uni_arc, out])
+        check(
+            res.returncode == 0
+            and listed.returncode == 0
+            and ext.returncode == 0
+            and same_file(find_one(out, "wrtest.txt"), TESTDATA / "wrtest.txt"),
+            "Unicode password BOM files",
+        )
+
+        uni_arc2 = Path(td) / "uni2.rk"
+        res = run(
+            ["create", "-e", "twofish-192", "--password-file-utf8", u8_nobom,
+             uni_arc2, TESTDATA / "wrtest.txt"]
+        )
+        listed = run(
+            ["list", "--password-file-utf8", u8_nobom, uni_arc2]
+        )
+        wrong = run(["list", "--password-file", u8_nobom, uni_arc2])
+        check(
+            res.returncode == 0
+            and listed.returncode == 0
+            and wrong.returncode != 0,
+            "forced UTF-8 password file",
+        )
+
+        direct_arc = Path(td) / "direct_utf8.rk"
+        res = run(
+            ["create", "-e", "square", "--password-utf8", "testpass",
+             direct_arc, TESTDATA / "wrtest.txt"]
+        )
+        listed = run(["list", "-p", "testpass", direct_arc])
+        check(res.returncode == 0 and listed.returncode == 0,
+              "password-utf8 direct option")
+
 
 def main():
     if not EXE.exists():

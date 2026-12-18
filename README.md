@@ -48,6 +48,12 @@ Passwords can alternatively come from `--password-env <var>`,
 the file/stdin forms take the first line and strip trailing CR/LF.  With
 `--password-prompt`, echo is disabled when reading from a console.
 
+Non-ASCII passwords use the system ANSI code page by default.  For portable
+Unicode input use `--password-utf8 <pw>`, `--password-env-utf8 <var>`,
+`--password-file-utf8 <file>`, or `--password-stdin-utf8`.  `--password-file`
+also auto-detects UTF-8, UTF-16LE, and UTF-16BE BOMs; console
+`--password-prompt` reads Unicode input directly.
+
 Examples:
 
 ```
@@ -89,11 +95,14 @@ rkarc extract setup.exe out
   Ciphers: `square` (1), `rijndael-128`/`aes` (2), `rijndael-192` (3),
   `rijndael-256` (4), `twofish-128` (5), `twofish-192` (6), `twofish-256` (7).
   Encryption uses ECB with zero padding to 128-bit blocks; both KDFs and the
-  WinRK password verifier are implemented in `src/rkcrypt.c`.  Command-line
-  and password-file strings are converted from the system ANSI code page to
-  UTF-16LE before hashing, matching Unicode passwords entered in WinRK on
-  Windows.  Empty archives can be created (zero input files), and both
-  unencrypted and encrypted SFX archives are supported.
+  WinRK password verifier are implemented in `src/rkcrypt.c`.  Passwords
+  from command-line/file options use the system ANSI code page by default;
+  `--password-utf8` and the `*-utf8` variants accept UTF-8, password files
+  auto-detect UTF-8/UTF-16 BOMs, and prompts read Unicode console input.
+  All forms are converted to UTF-16LE before hashing, matching Unicode
+  passwords entered in WinRK on Windows.  Empty archives can be created
+  (zero input files), and both unencrypted and encrypted SFX archives are
+  supported.
 * Compression and decompression support the standard WinRK archive codecs:
   - stored blocks (method 0, default),
   - PWCM (method 5) in `src/pwcmdec.c` - real context-mixing encoder,
@@ -124,5 +133,8 @@ rkarc extract setup.exe out
 * Limitations: multi-volume archives and codecs/handlers not used by the
   standard WinRK profiles (BZip2/ZIP and other legacy external handlers) are
   not implemented. Legacy archive extraction is supported; archive creation
-  continues to use the modern WinRK v2 container and codecs.
+  continues to use the modern WinRK v2 container and codecs. Some original
+  WinRK builds report a PPMdJ end-of-stream error when reading `rkarc`-created
+  method 14 archives even though the extracted bytes are correct; creation of
+  non-text methods is unaffected.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

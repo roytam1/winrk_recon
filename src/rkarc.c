@@ -593,7 +593,7 @@ static int parse_method(const char *s)
 }
 
 static int cmd_create(const char *arcname, const char *sfx_template, int method,
-                      int enc_method, const char *password,
+                      int enc_method, const char *password, int password_utf8,
                       int nfiles, char **names)
 {
     FILE *out;
@@ -628,7 +628,10 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             return 1;
         }
         rk_random_bytes(salt, (u32)keylen);
-        rk_kdf_salted(enc_method, password, salt, (u32)keylen, key);
+        if (password_utf8)
+            rk_kdf_salted_utf8(enc_method, password, salt, (u32)keylen, key);
+        else
+            rk_kdf_salted(enc_method, password, salt, (u32)keylen, key);
         rk_verifier(key, (u32)keylen, verifier);
         if (!rk_block_setkey(&cipher, enc_method, key, (u32)keylen)) {
             fprintf(stderr, "rkarc: cannot initialize cipher\n");
@@ -1412,7 +1415,8 @@ static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
 }
 
 static int cmd_extract_or_list(const char *arcname, const char *dest,
-                               int listonly, const char *password)
+                               int listonly, const char *password,
+                               int password_utf8)
 {
     u8 *arc = 0;
     u32 arclen = 0;
@@ -1487,11 +1491,17 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
             if (moff + 1u + saltlen + 20u > arclen) goto bad;
             salt = arc + moff + 1u;
             ver = salt + saltlen;
-            rk_kdf_salted(method, password, salt, saltlen, key);
+            if (password_utf8)
+                rk_kdf_salted_utf8(method, password, salt, saltlen, key);
+            else
+                rk_kdf_salted(method, password, salt, saltlen, key);
         } else {
             if (hl < 89u || moff + 1u + 20u > arclen) goto bad;
             ver = arc + moff + 1u;
-            rk_kdf_legacy(method, password, key);
+            if (password_utf8)
+                rk_kdf_legacy_utf8(method, password, key);
+            else
+                rk_kdf_legacy(method, password, key);
         }
         rk_verifier(key, (u32)keylen, chk);
         if (memcmp(chk, ver, 20) != 0) {
@@ -1865,61 +1875,141 @@ static char *password_read_stream(FILE *in)
     return (char*)mb.p;
 }
 
-static char *password_read_file(const char *path)
+static char *password_trim_ascii(char *s)
+{
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r'))
+        s[--len] = 0;
+    return s;
+}
+
+static char *password_wide_to_utf8(const WCHAR *w, size_t nchars)
+{
+    int need;
+    char *u;
+    while (nchars > 0 && (w[nchars - 1] == (WCHAR)10 ||
+                          w[nchars - 1] == (WCHAR)13))
+        nchars--;
+    if (nchars == 0) {
+        u = (char*)xmalloc(1);
+        u[0] = 0;
+        return u;
+    }
+    need = WideCharToMultiByte(CP_UTF8, 0, w, (int)nchars, 0, 0, 0, 0);
+    if (need < 0) need = 0;
+    u = (char*)xmalloc((size_t)need + 1);
+    if (need > 0)
+        WideCharToMultiByte(CP_UTF8, 0, w, (int)nchars, u, need, 0, 0);
+    u[need] = 0;
+    return u;
+}
+
+static char *password_utf16_to_utf8(const unsigned char *raw, size_t nbytes,
+                                    int big_endian)
+{
+    size_t nchars = nbytes / 2u;
+    WCHAR *w;
+    char *u;
+    size_t i;
+    w = (WCHAR*)xmalloc((nchars + 1u) * sizeof(WCHAR));
+    for (i = 0; i < nchars; i++) {
+        unsigned int c = big_endian
+            ? (((unsigned int)raw[i * 2] << 8) | raw[i * 2 + 1])
+            : ((unsigned int)raw[i * 2] | ((unsigned int)raw[i * 2 + 1] << 8));
+        w[i] = (WCHAR)c;
+    }
+    w[nchars] = 0;
+    u = password_wide_to_utf8(w, nchars);
+    free(w);
+    return u;
+}
+
+static char *password_read_file(const char *path, int force_utf8, int *is_utf8)
 {
     FILE *f;
     long n;
-    char *s;
-    size_t len;
+    unsigned char *raw;
+    char *result;
+    *is_utf8 = 0;
     f = fopen(path, "rb");
     if (!f) return 0;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
     n = ftell(f);
     if (n < 0 || n > 65535L) { fclose(f); return 0; }
     if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
-    s = (char*)xmalloc((size_t)n + 1);
-    if (n && fread(s, 1, (size_t)n, f) != (size_t)n) {
-        free(s);
+    raw = (unsigned char*)xmalloc((size_t)n + 1);
+    if (n && fread(raw, 1, (size_t)n, f) != (size_t)n) {
+        free(raw);
         fclose(f);
         return 0;
     }
     fclose(f);
-    s[n] = 0;
-    len = strlen(s);
-    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r'))
-        s[--len] = 0;
-    return s;
+    raw[n] = 0;
+    if (n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        result = (char*)xmalloc((size_t)n - 3u + 1u);
+        memcpy(result, raw + 3, (size_t)n - 3u);
+        result[n - 3] = 0;
+        free(raw);
+        *is_utf8 = 1;
+        return password_trim_ascii(result);
+    }
+    if (n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        result = password_utf16_to_utf8(raw + 2, (size_t)n - 2u, 0);
+        free(raw);
+        *is_utf8 = 1;
+        return result;
+    }
+    if (n >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+        result = password_utf16_to_utf8(raw + 2, (size_t)n - 2u, 1);
+        free(raw);
+        *is_utf8 = 1;
+        return result;
+    }
+    result = (char*)raw;
+    if (force_utf8) *is_utf8 = 1;
+    return password_trim_ascii(result);
 }
 
-static char *password_prompt(void)
+static char *password_prompt(int *is_utf8)
 {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
-    int is_console = 0;
     char *s;
+    *is_utf8 = 0;
     if (GetConsoleMode(h, &mode)) {
-        is_console = 1;
+        WCHAR wbuf[1024];
+        DWORD nr = 0;
         SetConsoleMode(h, mode & ~(DWORD)ENABLE_ECHO_INPUT);
+        fprintf(stderr, "Password: ");
+        fflush(stderr);
+        if (ReadConsoleW(h, wbuf, 1024, &nr, 0)) {
+            s = password_wide_to_utf8(wbuf, (size_t)nr);
+            *is_utf8 = 1;
+        } else {
+            s = (char*)xmalloc(1);
+            s[0] = 0;
+        }
+        SetConsoleMode(h, mode);
+        fprintf(stderr, "\n");
+        fflush(stderr);
+        return s;
     }
     fprintf(stderr, "Password: ");
     fflush(stderr);
     s = password_read_stream(stdin);
-    if (is_console) {
-        SetConsoleMode(h, mode);
-        fprintf(stderr, "\n");
-    }
     return s;
 }
 
 /* Parse password options.  Returns 1 if consumed, 0 if not a password
  * option, or -1 on error (message already printed). */
 static int password_option(int argc, char **argv, int *argi,
-                           const char **password, char **owned)
+                           const char **password, char **owned, int *is_utf8)
 {
     const char *opt = argv[*argi];
     const char *val = 0;
     char *tmp = 0;
     int r;
+    int src_utf8 = 0;
     r = opt_take(argc, argv, argi, "-p", "--password", &val);
     if (r < 0) {
         fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
@@ -1928,6 +2018,18 @@ static int password_option(int argc, char **argv, int *argi,
     if (r > 0) {
         if (*owned) { free(*owned); *owned = 0; }
         *password = val;
+        *is_utf8 = 0;
+        return 1;
+    }
+    r = opt_take_long(argc, argv, argi, "--password-utf8", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
+        return -1;
+    }
+    if (r > 0) {
+        if (*owned) { free(*owned); *owned = 0; }
+        *password = val;
+        *is_utf8 = 1;
         return 1;
     }
     r = opt_take_long(argc, argv, argi, "--password-env", &val);
@@ -1942,31 +2044,63 @@ static int password_option(int argc, char **argv, int *argi,
             return -1;
         }
         tmp = xstrdup(ev);
+        src_utf8 = 0;
     } else {
-        r = opt_take_long(argc, argv, argi, "--password-file", &val);
+        r = opt_take_long(argc, argv, argi, "--password-env-utf8", &val);
         if (r < 0) {
             fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
             return -1;
         }
         if (r > 0) {
-            tmp = password_read_file(val);
-            if (!tmp) {
-                fprintf(stderr, "rkarc: cannot read password file '%s'\n", val);
+            const char *ev = getenv(val);
+            if (!ev) {
+                fprintf(stderr, "rkarc: environment variable '%s' is not set\n", val);
                 return -1;
             }
-        } else if (!strcmp(opt, "--password-stdin")) {
-            (*argi)++;
-            tmp = password_read_stream(stdin);
-        } else if (!strcmp(opt, "--password-prompt")) {
-            (*argi)++;
-            tmp = password_prompt();
+            tmp = xstrdup(ev);
+            src_utf8 = 1;
         } else {
-            return 0;
+            r = opt_take_long(argc, argv, argi, "--password-file", &val);
+            if (r < 0) {
+                fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
+                return -1;
+            }
+            if (r > 0) {
+                tmp = password_read_file(val, 0, &src_utf8);
+                if (!tmp) {
+                    fprintf(stderr, "rkarc: cannot read password file '%s'\n", val);
+                    return -1;
+                }
+            } else {
+                r = opt_take_long(argc, argv, argi, "--password-file-utf8", &val);
+                if (r < 0) {
+                    fprintf(stderr, "rkarc: option '%s' requires an argument\n", opt);
+                    return -1;
+                }
+                if (r > 0) {
+                    tmp = password_read_file(val, 1, &src_utf8);
+                    if (!tmp) {
+                        fprintf(stderr, "rkarc: cannot read password file '%s'\n", val);
+                        return -1;
+                    }
+                } else if (!strcmp(opt, "--password-stdin") ||
+                           !strcmp(opt, "--password-stdin-utf8")) {
+                    (*argi)++;
+                    tmp = password_read_stream(stdin);
+                    src_utf8 = !strcmp(opt, "--password-stdin-utf8") ? 1 : 0;
+                } else if (!strcmp(opt, "--password-prompt")) {
+                    (*argi)++;
+                    tmp = password_prompt(&src_utf8);
+                } else {
+                    return 0;
+                }
+            }
         }
     }
     if (*owned) free(*owned);
     *owned = tmp;
     *password = tmp;
+    *is_utf8 = src_utf8;
     return 1;
 }
 
@@ -1994,8 +2128,11 @@ static void usage(void)
     fprintf(stderr,
         "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
         "         -m/--method <method>; attached forms (-pPW, --password=PW) work too\n"
-        "Password sources: -p/--password <pw>, --password-env <var>,\n"
-        "         --password-file <file>, --password-stdin, --password-prompt\n");
+        "Password sources: -p/--password <pw>, --password-utf8 <pw>,\n"
+        "         --password-env <var>, --password-env-utf8 <var>,\n"
+        "         --password-file <file>, --password-file-utf8 <file>,\n"
+        "         --password-stdin, --password-stdin-utf8, --password-prompt\n"
+        "         (password files auto-detect UTF-8/UTF-16 BOMs)\n");
 }
 
 int main(int argc, char **argv)
@@ -2010,12 +2147,14 @@ int main(int argc, char **argv)
         int enc_method = 0;
         const char *password = 0;
         char *password_owned = 0;
+        int password_utf8 = 0;
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
             if (!strcmp(a, "--")) { argi++; break; }
             if (a[0] != '-' || !a[1]) break;
-            r = password_option(argc, argv, &argi, &password, &password_owned);
+            r = password_option(argc, argv, &argi, &password, &password_owned,
+                                &password_utf8);
             if (r < 0) return 1;
             if (r > 0) continue;
             r = opt_take(argc, argv, &argi, "-m", "--method", &val);
@@ -2044,7 +2183,7 @@ int main(int argc, char **argv)
         }
         {
             int rc = cmd_create(argv[argi], 0, method, enc_method, password,
-                                argc - argi - 1, argv + argi + 1);
+                                password_utf8, argc - argi - 1, argv + argi + 1);
             free(password_owned);
             return rc;
         }
@@ -2055,12 +2194,14 @@ int main(int argc, char **argv)
         int enc_method = 0;
         const char *password = 0;
         char *password_owned = 0;
+        int password_utf8 = 0;
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
             if (!strcmp(a, "--")) { argi++; break; }
             if (a[0] != '-' || !a[1]) break;
-            r = password_option(argc, argv, &argi, &password, &password_owned);
+            r = password_option(argc, argv, &argi, &password, &password_owned,
+                                &password_utf8);
             if (r < 0) return 1;
             if (r > 0) continue;
             r = opt_take(argc, argv, &argi, "-m", "--method", &val);
@@ -2089,7 +2230,8 @@ int main(int argc, char **argv)
         }
         {
             int rc = cmd_create(argv[argi], argv[argi + 1], method, enc_method,
-                                password, argc - argi - 2, argv + argi + 2);
+                                password, password_utf8, argc - argi - 2,
+                                argv + argi + 2);
             free(password_owned);
             return rc;
         }
@@ -2104,6 +2246,7 @@ int main(int argc, char **argv)
         const char *dest = ".";
         const char *password = 0;
         char *password_owned = 0;
+        int password_utf8 = 0;
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
@@ -2119,7 +2262,8 @@ int main(int argc, char **argv)
                 break;
             }
             if (a[0] == '-' && a[1]) {
-                r = password_option(argc, argv, &argi, &password, &password_owned);
+                r = password_option(argc, argv, &argi, &password, &password_owned,
+                                    &password_utf8);
                 if (r < 0) return 1;
                 if (r > 0) continue;
                 fprintf(stderr, "rkarc: unknown option '%s'\n", a);
@@ -2135,7 +2279,8 @@ int main(int argc, char **argv)
         if (!arcname) { usage(); free(password_owned); return 1; }
         if (listonly && npos > 1) { fprintf(stderr, "rkarc: too many arguments\n"); free(password_owned); return 1; }
         {
-            int rc = cmd_extract_or_list(arcname, dest, listonly, password);
+            int rc = cmd_extract_or_list(arcname, dest, listonly, password,
+                                         password_utf8);
             free(password_owned);
             return rc;
         }

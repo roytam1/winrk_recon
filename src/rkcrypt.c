@@ -252,11 +252,11 @@ static void sha256_bytes(const u8 *p, u32 n, u8 out[32])
 }
 
 /* ===================== password conversion ===================== */
-/* Convert command-line password (system ANSI multibyte) to UTF-16LE bytes.
- * This matches the Unicode text entered in WinRK's password dialog on
- * Windows.  Returns malloc'ed buffer or NULL on failure; *outlen receives
- * the byte count excluding any NUL terminator. */
-static u8 *password_utf16(const char *password, u32 *outlen)
+/* Convert a narrow password string from code page `cp` (CP_ACP or CP_UTF8)
+ * to UTF-16LE bytes.  This matches the Unicode text entered in WinRK's
+ * password dialog on Windows.  Returns malloc'ed buffer or NULL on failure;
+ * *outlen receives the byte count excluding any NUL terminator. */
+static u8 *password_utf16_cp(UINT cp, const char *password, u32 *outlen)
 {
     int wlen;
     WCHAR *w = 0;
@@ -264,11 +264,11 @@ static u8 *password_utf16(const char *password, u32 *outlen)
     u32 n;
     u32 i;
     if (!password) return 0;
-    wlen = MultiByteToWideChar(CP_ACP, 0, password, -1, (LPWSTR)0, 0);
+    wlen = MultiByteToWideChar(cp, 0, password, -1, (LPWSTR)0, 0);
     if (wlen > 0) {
         w = (WCHAR *)malloc(sizeof(WCHAR) * (size_t)wlen);
         if (!w) return 0;
-        if (MultiByteToWideChar(CP_ACP, 0, password, -1, w, wlen) <= 0) {
+        if (MultiByteToWideChar(cp, 0, password, -1, w, wlen) <= 0) {
             free(w);
             w = 0;
         }
@@ -300,19 +300,14 @@ static u8 *password_utf16(const char *password, u32 *outlen)
     return buf;
 }
 
-/* ===================== KDF / verifier ===================== */
-void rk_kdf_legacy(int method, const char *password, unsigned char key[32])
+static void kdf_legacy_utf16(int method, const u8 *pw, u32 pwlen,
+                             unsigned char key[32])
 {
     int keylen = rk_cipher_keylen(method);
     u8 h[32], tmp[32];
-    u8 *pw;
-    u32 pwlen = 0;
     int i;
-    if (keylen <= 0 || !password) { memset(key, 0, 32); return; }
-    pw = password_utf16(password, &pwlen);
-    if (!pw) { memset(key, 0, 32); return; }
+    if (keylen <= 0 || !pw) { memset(key, 0, 32); return; }
     sha256_bytes(pw, pwlen, h);
-    free(pw);
     for (i = 0; i < 20000; i++) {
         sha256_bytes(h, 32, tmp);
         memcpy(h, tmp, 32);
@@ -320,30 +315,75 @@ void rk_kdf_legacy(int method, const char *password, unsigned char key[32])
     memcpy(key, h, (size_t)keylen);
 }
 
-void rk_kdf_salted(int method, const char *password,
-                   const unsigned char *salt, unsigned int saltlen,
-                   unsigned char key[32])
+static void kdf_salted_utf16(int method, const u8 *pw, u32 pwlen,
+                             const unsigned char *salt, unsigned int saltlen,
+                             unsigned char key[32])
 {
     int keylen = rk_cipher_keylen(method);
     u8 h[32];
     u8 buf[96];
-    u8 *pw;
-    u32 pwlen = 0;
     int i;
-    if (keylen <= 0 || !password || !salt || saltlen > 64u) {
+    if (keylen <= 0 || !pw || !salt || saltlen > 64u) {
         memset(key, 0, 32);
         return;
     }
-    pw = password_utf16(password, &pwlen);
-    if (!pw) { memset(key, 0, 32); return; }
     sha256_bytes(pw, pwlen, h);
-    free(pw);
     for (i = 0; i < 20000; i++) {
         memcpy(buf, h, 32);
         memcpy(buf + 32, salt, saltlen);
         sha256_bytes(buf, 32u + saltlen, h);
     }
     memcpy(key, h, (size_t)keylen);
+}
+
+/* ===================== KDF / verifier ===================== */
+void rk_kdf_legacy(int method, const char *password, unsigned char key[32])
+{
+    u8 *pw;
+    u32 pwlen = 0;
+    if (!password) { memset(key, 0, 32); return; }
+    pw = password_utf16_cp(CP_ACP, password, &pwlen);
+    if (!pw) { memset(key, 0, 32); return; }
+    kdf_legacy_utf16(method, pw, pwlen, key);
+    free(pw);
+}
+
+void rk_kdf_salted(int method, const char *password,
+                   const unsigned char *salt, unsigned int saltlen,
+                   unsigned char key[32])
+{
+    u8 *pw;
+    u32 pwlen = 0;
+    if (!password) { memset(key, 0, 32); return; }
+    pw = password_utf16_cp(CP_ACP, password, &pwlen);
+    if (!pw) { memset(key, 0, 32); return; }
+    kdf_salted_utf16(method, pw, pwlen, salt, saltlen, key);
+    free(pw);
+}
+
+void rk_kdf_legacy_utf8(int method, const char *password_utf8,
+                        unsigned char key[32])
+{
+    u8 *pw;
+    u32 pwlen = 0;
+    if (!password_utf8) { memset(key, 0, 32); return; }
+    pw = password_utf16_cp(CP_UTF8, password_utf8, &pwlen);
+    if (!pw) { memset(key, 0, 32); return; }
+    kdf_legacy_utf16(method, pw, pwlen, key);
+    free(pw);
+}
+
+void rk_kdf_salted_utf8(int method, const char *password_utf8,
+                        const unsigned char *salt, unsigned int saltlen,
+                        unsigned char key[32])
+{
+    u8 *pw;
+    u32 pwlen = 0;
+    if (!password_utf8) { memset(key, 0, 32); return; }
+    pw = password_utf16_cp(CP_UTF8, password_utf8, &pwlen);
+    if (!pw) { memset(key, 0, 32); return; }
+    kdf_salted_utf16(method, pw, pwlen, salt, saltlen, key);
+    free(pw);
 }
 
 void rk_verifier(const unsigned char *key, unsigned int keylen,
