@@ -26,22 +26,26 @@ The result is `rkarc.exe`.  The sources are plain C89 (no C99/GNU extensions).
 ## Usage
 
 ```
-rkarc create [-m <method>] <archive.rk> <file>...
-rkarc create-sfx [-m <method>] <out.exe> <stub.exe> <file>...
-rkarc extract <archive.rk|archive.exe> [destination-directory]
-rkarc list <archive.rk|archive.exe>
+rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> <file>...
+rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> <file>...
+rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
+rkarc list [-p <password>] <archive.rk|archive.exe>
 ```
 
 Aliases: `c`, `a`, `add` for create; `sfx` for create-sfx; `x`, `unpack`
 for extract; `l`, `t`, `test` for list.
+
+Options may use `--method`, `--encrypt`/`--cipher`, and `--password`; attached
+forms such as `-ppassword`, `--password=password` and `-eaes256` also work.
 
 Examples:
 
 ```
 rkarc create test.rk hello.txt data.bin
 rkarc create -m 11 test.rk hello.txt data.bin
-rkarc list test.rk
-rkarc extract test.rk out
+rkarc create -m 11 -e twofish-256 -p secret enc.rk hello.txt
+rkarc list -p secret enc.rk
+rkarc extract -p secret enc.rk out
 
 rkarc create-sfx setup.exe rk_english.sfx hello.txt data.bin
 rkarc extract setup.exe out
@@ -61,6 +65,16 @@ rkarc extract setup.exe out
   `0xA2`/`0xA4`/`0xA6` with big-endian field metadata and legacy codecs
   (ROLZ method 0, PPMD/PPMZ method 1, BitStream LSB/MSB methods 3/4).
   The legacy samples in `testdata/legacy_*.rk` verify these paths.
+* Archive encryption is supported for both formats:
+  - legacy WinRK 1.14 unsalted encryption is readable (`testdata/enc_*.rk`,
+    password `testpass`),
+  - current WinRK salted encryption is readable (including empty archives),
+  - `rkarc create`/`create-sfx` with `-e <cipher> -p <password>` writes
+    modern WinRK v2 salted-encrypted archives using a random salt.
+  Ciphers: `square` (1), `rijndael-128`/`aes` (2), `rijndael-192` (3),
+  `rijndael-256` (4), `twofish-128` (5), `twofish-192` (6), `twofish-256` (7).
+  Encryption uses ECB with zero padding to 128-bit blocks; both KDFs and the
+  WinRK password verifier are implemented in `src/rkcrypt.c`.
 * Compression and decompression support the standard WinRK archive codecs:
   - stored blocks (method 0, default),
   - PWCM (method 5) in `src/pwcmdec.c` - real context-mixing encoder,
@@ -79,15 +93,15 @@ rkarc extract setup.exe out
     (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) decoders for
     reading old archives.
 * Creation method selector:
-  `rkarc create [-m <method>] <archive.rk> <file>...`
+  `rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> <file>...`
   Methods: `store`/`0`, `pwcm`/`5`, `fpw1`..`fpw4`/`6`..`9`, `fast`/`rolz2`/`11`,
-  `lz77`/`12`, `ppmd`/`ppmdj`/`14`, `rolz3`/`fast15`/`15`. The same `-m`
-  option works with `create-sfx`.
+  `lz77`/`12`, `ppmd`/`ppmdj`/`14`, `rolz3`/`fast15`/`15`. The same `-m`,
+  `-e` and `-p` options work with `create-sfx`.
 * Sample archives for the codecs are in `testdata/` and are verified by
   extracting them and comparing against `testdata/wrtest.bin`,
   `testdata/wrtest.txt`, and `testdata/dicttest.txt`.
-* Limitations: encrypted archives, multi-volume archives, and codecs/handlers
-  not used by the standard WinRK profiles (BZip2/ZIP and other legacy external
-  handlers) are not implemented. Legacy archive extraction is supported;
-  archive creation continues to use the modern WinRK v2 container and codecs.
+* Limitations: multi-volume archives and codecs/handlers not used by the
+  standard WinRK profiles (BZip2/ZIP and other legacy external handlers) are
+  not implemented. Legacy archive extraction is supported; archive creation
+  continues to use the modern WinRK v2 container and codecs.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

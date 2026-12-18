@@ -55,6 +55,31 @@ extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
 #include "rolzlegdec.h"
 #include "bslegdec.h"
 #include "ppmdlegdec.h"
+#include "rkcrypt.h"
+
+static RkBlockCipher g_arc_cipher;
+static int g_arc_encrypted = 0;
+
+static void rk_random_bytes(u8 *buf, u32 n)
+{
+    static u32 state = 0;
+    LARGE_INTEGER qpc;
+    u32 i;
+    if (!state) {
+        state = (u32)GetTickCount() ^ ((u32)GetCurrentProcessId() << 16)
+              ^ 0x9E3779B9u;
+    }
+    QueryPerformanceCounter(&qpc);
+    state ^= (u32)qpc.LowPart;
+    state ^= (u32)qpc.HighPart << 7;
+    if (!state) state = 0xA5A5A5A5u;
+    for (i = 0; i < n; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        buf[i] = (u8)(state ^ (state >> 24));
+    }
+}
 
 static void *xmalloc(size_t n)
 {
@@ -529,11 +554,21 @@ typedef struct {
 } RkBlock;
 
 /* ---------------- create ---------------- */
-static int write_section(FILE *out, u8 marker, const MBuf *raw)
+static int write_section(FILE *out, u8 marker, const MBuf *raw,
+                         const RkBlockCipher *cipher)
 {
     u32 clen = 0;
     u8 *comp = rc_meta_compress(raw->p, raw->len, &clen);
     if (!comp && clen) return 0;
+    if (cipher) {
+        u32 elen = 0;
+        u8 *enc = rk_encrypt_zeros(cipher, comp, clen, &elen);
+        free(comp);
+        if (!enc) return 0;
+        comp = enc;
+        clen = elen;
+        marker = (u8)(marker | 0x10u);
+    }
     fputc(marker, out);
     fput32le(out, clen);
     if (clen && fwrite(comp, 1, clen, out) != clen) { free(comp); return 0; }
@@ -558,6 +593,7 @@ static int parse_method(const char *s)
 }
 
 static int cmd_create(const char *arcname, const char *sfx_template, int method,
+                      int enc_method, const char *password,
                       int nfiles, char **names)
 {
     FILE *out;
@@ -572,6 +608,36 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     SYSTEMTIME now;
     u16 nowdate, nowtime;
     int ok = 0;
+    RkBlockCipher cipher;
+    int do_enc = 0;
+    int keylen = 0;
+    u8 salt[32];
+    u8 key[32];
+    u8 verifier[20];
+    u32 body_len = 68;
+    u32 cd_flags = 0x100;
+
+    if (enc_method) {
+        if (!password) {
+            fprintf(stderr, "rkarc: --encrypt requires --password\n");
+            return 1;
+        }
+        keylen = rk_cipher_keylen(enc_method);
+        if (keylen <= 0) {
+            fprintf(stderr, "rkarc: unsupported encryption method\n");
+            return 1;
+        }
+        rk_random_bytes(salt, (u32)keylen);
+        rk_kdf_salted(enc_method, password, salt, (u32)keylen, key);
+        rk_verifier(key, (u32)keylen, verifier);
+        if (!rk_block_setkey(&cipher, enc_method, key, (u32)keylen)) {
+            fprintf(stderr, "rkarc: cannot initialize cipher\n");
+            return 1;
+        }
+        do_enc = 1;
+        body_len = (u32)(68 + 1 + keylen + 20);
+        cd_flags |= 1u;
+    }
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
     blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
@@ -684,7 +750,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
         u32 total_read = 0;
         long pos;
         crc_init(&crc);
-        if (method == 0) {
+        if (method == 0 && !do_enc) {
             if (ftell(out) < 0) { fclose(out); goto done; }
             pos = ftell(out);
             blockoff[i].lo = (u32)pos - base_offset.lo;
@@ -713,6 +779,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             u32 fsz = files[i].size.lo;
             u8 *raw;
             u8 *payload = 0;
+            int payload_alloc = 0;
             in = fopen(names[i], "rb");
             if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
             raw = (u8*)xmalloc(fsz ? fsz : 1);
@@ -725,7 +792,15 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             crc_update(&crc, raw, fsz);
             files[i].crc = crc_final(&crc);
             payload_len = 0;
-            if (method == 5) payload = pwcm_compress(raw, fsz, &payload_len);
+            if (method == 0) {
+                payload = (u8*)xmalloc(fsz + 2u);
+                if (payload) {
+                    payload[0] = 0; payload[1] = 0;
+                    if (fsz) memcpy(payload + 2, raw, fsz);
+                    payload_len = fsz + 2u;
+                    payload_alloc = 1;
+                }
+            } else if (method == 5) payload = pwcm_compress(raw, fsz, &payload_len);
             else if (method >= 6 && method <= 9) payload = fpw_compress(method, raw, fsz, &payload_len);
             else if (method == 11 || method == 12 || method == 15) payload = fast_compress(method, raw, fsz, &payload_len);
             else if (method == 14) payload = ppmd_text_compress(raw, fsz, &payload_len);
@@ -735,11 +810,20 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
                 fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n", names[i], method);
                 goto done;
             }
+            if (do_enc) {
+                u32 elen = 0;
+                u8 *enc = rk_encrypt_zeros(&cipher, payload, payload_len, &elen);
+                free(payload);
+                if (!enc) { fclose(out); fprintf(stderr, "rkarc: encryption failed\n"); goto done; }
+                payload = enc;
+                payload_len = elen;
+            }
+            (void)payload_alloc;
             pos = ftell(out);
             if (pos < 0) { free(payload); fclose(out); goto done; }
             blockoff[i].lo = (u32)pos - base_offset.lo;
             blockoff[i].hi = 0;
-            fputc(0xA0, out);
+            fputc(do_enc ? 0xB0 : 0xA0, out);
             fput32le(out, payload_len);
             if (payload_len && fwrite(payload, 1, payload_len, out) != payload_len) {
                 free(payload); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done;
@@ -785,18 +869,18 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
 
     /* metadata sections */
     off_blocks.lo = (u32)ftell(out) - base_offset.lo; off_blocks.hi = 0;
-    if (!write_section(out, 0xC2, &bblk)) { fclose(out); goto done; }
+    if (!write_section(out, 0xC2, &bblk, do_enc ? &cipher : 0)) { fclose(out); goto done; }
     off_frags.lo = (u32)ftell(out) - base_offset.lo; off_frags.hi = 0;
-    if (!write_section(out, 0xC4, &bfrag)) { fclose(out); goto done; }
+    if (!write_section(out, 0xC4, &bfrag, do_enc ? &cipher : 0)) { fclose(out); goto done; }
     off_files.lo = (u32)ftell(out) - base_offset.lo; off_files.hi = 0;
-    if (!write_section(out, 0xC6, &bfile)) { fclose(out); goto done; }
+    if (!write_section(out, 0xC6, &bfile, do_enc ? &cipher : 0)) { fclose(out); goto done; }
 
     /* archive CD header */
     GetSystemTime(&now);
     nowdate = rk_date_word(&now);
     nowtime = rk_time_word(&now);
     fputc(0xCD, out);
-    fput32le(out, 68);
+    fput32le(out, body_len);
     fput16le(out, nowdate);
     fput16le(out, nowtime);
     fput16le(out, 0x0301);
@@ -810,10 +894,15 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     fput32le(out, (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_blocks);
-    fput32le(out, 0x100);
+    fput32le(out, cd_flags);
+    if (do_enc) {
+        fputc((int)(0x80u | (u32)enc_method), out);
+        if (fwrite(salt, 1, (size_t)keylen, out) != (size_t)keylen) { fclose(out); goto done; }
+        if (fwrite(verifier, 1, 20, out) != 20) { fclose(out); goto done; }
+    }
     cd_size_pos.lo = (u32)ftell(out); cd_size_pos.hi = 0;
     { U64 z; z.lo = 0; z.hi = 0; fput64le(out, z); }
-    fput32le(out, 68);
+    fput32le(out, body_len);
 
     /* volume footer */
     fputc(0xAC, out);
@@ -881,15 +970,41 @@ static u8 *read_whole_file(const char *path, u32 *lenp)
     return buf;
 }
 
-static int get_section_payload(const u8 *arc, u32 arclen, U64 off, const u8 **pp, u32 *plen, u8 expect)
+static int get_section_payload(const u8 *arc, u32 arclen, U64 off,
+                               const u8 **pp, u32 *plen, u8 expect,
+                               u8 **decbuf)
 {
     u32 o, len;
+    u8 m;
+    int isenc;
+    *decbuf = 0;
     if (off.hi != 0 || off.lo > arclen || arclen - off.lo < 9) return 0;
     o = off.lo;
-    if (arc[o] != expect && arc[o] != (u8)(expect - 0x20u)) return 0;
+    m = arc[o];
+    isenc = 0;
+    if (m == expect || m == (u8)(expect - 0x20u)) {
+        isenc = 0;
+    } else if (m == (u8)(expect + 0x10u) || m == (u8)(expect - 0x10u)) {
+        isenc = 1;
+    } else {
+        return 0;
+    }
     len = get32le(arc + o + 1);
     if (len > arclen - o - 9) return 0;
-    *pp = arc + o + 5;
+    if (get32le(arc + o + 5 + len) != len) return 0;
+    if (isenc) {
+        u8 *dec;
+        if (!g_arc_encrypted || (len & 15u) != 0u) return 0;
+        dec = (u8*)xmalloc(len ? len : 1);
+        if (!rk_decrypt_buffer(&g_arc_cipher, arc + o + 5, len, dec)) {
+            free(dec);
+            return 0;
+        }
+        *decbuf = dec;
+        *pp = dec;
+    } else {
+        *pp = arc + o + 5;
+    }
     *plen = len;
     return 1;
 }
@@ -1191,22 +1306,10 @@ done:
     return ok;
 }
 
-static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
-                            u32 bidx, u8 *out, u32 outlen)
+static int decompress_payload(const u8 *p, u32 len, u8 *out, u32 outlen)
 {
-    U64 off;
-    const u8 *p;
-    u32 len;
-    if (bidx >= nb) return 0;
-    off = blks[bidx].offset;
-    if (off.hi != 0 || off.lo > arclen || arclen - off.lo < 9) return 0;
-    if (arc[off.lo] != 0xA0) return 0;
-    len = get32le(arc + off.lo + 1);
-    if (len > arclen - off.lo - 9) return 0;
-    p = arc + off.lo + 5;
-    if (get32le(arc + off.lo + 5 + len) != len) return 0;
     if (len < 2) return 0;
-    if (get32le(p + 0) == 0 || (p[0] == 0 && p[1] == 0)) {
+    if (p[0] == 0 && p[1] == 0) {
         u32 rawlen = len - 2;
         if (rawlen < outlen) return 0;
         memcpy(out, p + 2, outlen);
@@ -1266,7 +1369,41 @@ static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
     return 0;
 }
 
-static int cmd_extract_or_list(const char *arcname, const char *dest, int listonly)
+static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
+                            u32 bidx, u8 *out, u32 outlen)
+{
+    U64 off;
+    const u8 *p;
+    u32 len;
+    u8 marker;
+    u8 *dec = 0;
+    int ok;
+    if (bidx >= nb) return 0;
+    off = blks[bidx].offset;
+    if (off.hi != 0 || off.lo > arclen || arclen - off.lo < 9) return 0;
+    marker = arc[off.lo];
+    len = get32le(arc + off.lo + 1);
+    if (len > arclen - off.lo - 9) return 0;
+    p = arc + off.lo + 5;
+    if (get32le(arc + off.lo + 5 + len) != len) return 0;
+    if (marker == 0xB0) {
+        if (!g_arc_encrypted || (len & 15u) != 0u) return 0;
+        dec = (u8*)xmalloc(len ? len : 1);
+        if (!rk_decrypt_buffer(&g_arc_cipher, p, len, dec)) {
+            free(dec);
+            return 0;
+        }
+        p = dec;
+    } else if (marker != 0xA0) {
+        return 0;
+    }
+    ok = decompress_payload(p, len, out, outlen);
+    free(dec);
+    return ok;
+}
+
+static int cmd_extract_or_list(const char *arcname, const char *dest,
+                               int listonly, const char *password)
 {
     u8 *arc = 0;
     u32 arclen = 0;
@@ -1281,6 +1418,8 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     Sec sec;
     int ok = 0;
     int legacy_meta = 0;
+    int salted = 0;
+    u8 *secbuf = 0;
 
     arc = read_whole_file(arcname, &arclen);
     if (!arc) { fprintf(stderr, "rkarc: cannot read '%s'\n", arcname); return 1; }
@@ -1297,16 +1436,12 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     }
     {
         u32 hl;
-        if (arc[vol - 4] != 68 || arc[vol - 5] != 68) {
-            /* appended header length is 4 bytes immediately before footer */
-            if (get32le(arc + vol - 4) != 68) goto bad;
-        }
         hl = get32le(arc + vol - 4);
-        if (hl + 73 > arclen) goto bad;
-        cd = vol - 4 - hl - 5;
+        if (hl < 68u || hl > arclen - 55u) goto bad;
+        cd = arclen - 55u - hl;
+        if (arc[cd] != 0xCD) goto bad;
+        if (get32le(arc + cd + 1) != hl) goto bad;
     }
-    if (arc[cd] != 0xCD) goto bad;
-    if (get32le(arc + cd + 1) != 68) goto bad;
     hdr = cd + 5;
     /* timestamp/version bytes hdr..hdr+7 */
     nfiles = get32le(arc + hdr + 8);
@@ -1315,10 +1450,62 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     off_frags = u64_add(get64le(arc + hdr + 32), base_off);
     nblocks = get32le(arc + hdr + 40);
     off_blocks = u64_add(get64le(arc + hdr + 48), base_off);
-    total_size = get64le(arc + hdr + 60);
-    (void)total_size;
+    g_arc_encrypted = 0;
+    if (get32le(arc + hdr + 56) & 1u) {
+        u32 moff = hdr + 60u;
+        u32 hl = get32le(arc + cd + 1);
+        u8 mb;
+        int method, keylen;
+        const u8 *salt = 0;
+        const u8 *ver = 0;
+        u32 saltlen = 0;
+        u32 totaloff;
+        u8 key[32];
+        u8 chk[20];
+        if (!password) {
+            fprintf(stderr, "rkarc: archive is encrypted; password required (-p)\n");
+            goto done;
+        }
+        if (hl <= 60u || moff >= arclen) goto bad;
+        mb = arc[moff];
+        if (mb & 0x80u) { method = (int)(mb & 0x7Fu); salted = 1; }
+        else { method = (int)mb; salted = 0; }
+        keylen = rk_cipher_keylen(method);
+        if (keylen <= 0) goto bad;
+        if (salted) {
+            saltlen = (u32)keylen;
+            if (hl < 68u + 1u + saltlen + 20u) goto bad;
+            if (moff + 1u + saltlen + 20u > arclen) goto bad;
+            salt = arc + moff + 1u;
+            ver = salt + saltlen;
+            rk_kdf_salted(method, password, salt, saltlen, key);
+        } else {
+            if (hl < 89u || moff + 1u + 20u > arclen) goto bad;
+            ver = arc + moff + 1u;
+            rk_kdf_legacy(method, password, key);
+        }
+        rk_verifier(key, (u32)keylen, chk);
+        if (memcmp(chk, ver, 20) != 0) {
+            fprintf(stderr, "rkarc: invalid password\n");
+            goto done;
+        }
+        if (!rk_block_setkey(&g_arc_cipher, method, key, (u32)keylen)) goto bad;
+        totaloff = moff + 1u + saltlen + 20u;
+        if (totaloff + 8u > hdr + hl) goto bad;
+        total_size = get64le(arc + totaloff);
+        (void)total_size;
+        g_arc_encrypted = 1;
+    } else {
+        if (get32le(arc + cd + 1) < 68u) goto bad;
+        total_size = get64le(arc + hdr + 60);
+        (void)total_size;
+    }
+    if (nfiles == 0 && nfrags == 0 && nblocks == 0) {
+        ok = 1;
+        goto done;
+    }
     if (off_blocks.hi != 0 || off_blocks.lo >= arclen) goto bad;
-    legacy_meta = (arc[off_blocks.lo] == 0xA2u);
+    legacy_meta = ((arc[off_blocks.lo] & 0xE0u) == 0xA0u);
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
     memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
@@ -1328,7 +1515,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     memset(blks, 0, sizeof(RkBlock) * (nblocks ? nblocks : 1));
 
     /* files section */
-    if (!get_section_payload(arc, arclen, off_files, &sp, &slen, 0xC6)) goto bad;
+    if (!get_section_payload(arc, arclen, off_files, &sp, &slen, 0xC6, &secbuf)) goto bad;
     if (legacy_meta) {
         LegSec ls;
         ls.dec = rolzleg_open(sp, slen, 0x200000u);
@@ -1384,9 +1571,11 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     rc_dec_close(sec.dec);
     if (sec.err) goto bad;
     }
+    free(secbuf);
+    secbuf = 0;
 
     /* fragments section */
-    if (!get_section_payload(arc, arclen, off_frags, &sp, &slen, 0xC4)) goto bad;
+    if (!get_section_payload(arc, arclen, off_frags, &sp, &slen, 0xC4, &secbuf)) goto bad;
     if (legacy_meta) {
         LegSec ls;
         ls.dec = rolzleg_open(sp, slen, 0x200000u);
@@ -1478,9 +1667,11 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     rc_dec_close(sec.dec);
     if (sec.err) goto bad;
     }
+    free(secbuf);
+    secbuf = 0;
 
     /* blocks section */
-    if (!get_section_payload(arc, arclen, off_blocks, &sp, &slen, 0xC2)) goto bad;
+    if (!get_section_payload(arc, arclen, off_blocks, &sp, &slen, 0xC2, &secbuf)) goto bad;
     if (legacy_meta) {
         LegSec ls;
         ls.dec = rolzleg_open(sp, slen, 0x200000u);
@@ -1505,6 +1696,8 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
     rc_dec_close(sec.dec);
     if (sec.err) goto bad;
     }
+    free(secbuf);
+    secbuf = 0;
 
     if (listonly) {
         for (i = 0; i < nfiles; i++) {
@@ -1581,6 +1774,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest, int liston
 bad:
     fprintf(stderr, "rkarc: invalid or corrupted WinRK archive\n");
 done:
+    free(secbuf);
     if (files) {
         for (i = 0; i < nfiles; i++) free(files[i].name);
         free(files);
@@ -1591,83 +1785,196 @@ done:
     return ok ? 0 : 1;
 }
 
+static int opt_take(int argc, char **argv, int *idx,
+                    const char *sh, const char *lg, const char **val)
+{
+    const char *a = argv[*idx];
+    size_t sl = strlen(sh), ll = strlen(lg);
+    if (strncmp(a, lg, ll) == 0) {
+        if (a[ll] == '=') {
+            *val = a + ll + 1;
+            (*idx)++;
+            return 1;
+        }
+        if (a[ll] == 0) {
+            if (*idx + 1 >= argc) return -1;
+            *val = argv[++(*idx)];
+            (*idx)++;
+            return 1;
+        }
+    }
+    if (strncmp(a, sh, sl) == 0) {
+        if (a[sl] == 0) {
+            if (*idx + 1 >= argc) return -1;
+            *val = argv[++(*idx)];
+            (*idx)++;
+            return 1;
+        }
+        if (a[sl] == '=') {
+            *val = a + sl + 1;
+            (*idx)++;
+            return 1;
+        }
+        *val = a + sl;
+        (*idx)++;
+        return 1;
+    }
+    return 0;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
         "WinRK archive tool (rkarc)\n"
         "Usage:\n"
-        "  rkarc create [-m <method>] <archive.rk> <file>...\n"
-        "                                        create a WinRK v2 archive\n"
-        "  rkarc create-sfx [-m <method>] <out.exe> <stub.exe> <file>...\n"
-        "                                        create a self-extracting archive\n"
-        "  rkarc extract <archive.rk> [dir]      extract archive files\n"
-        "  rkarc list <archive.rk>               list archive contents\n"
+        "  rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> <file>...\n"
+        "                                        create a WinRK v2 archive\n");
+    fprintf(stderr,
+        "  rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> <file>...\n"
+        "                                        create a self-extracting archive\n");
+    fprintf(stderr,
+        "  rkarc extract [-p <password>] <archive.rk> [dir]\n"
+        "                                        extract archive files\n"
+        "  rkarc list [-p <password>] <archive.rk>\n"
+        "                                        list archive contents\n"
         "Aliases: c/a = create, x = extract, l = list\n");
     fprintf(stderr,
         "Methods: store (0, default), pwcm (5), fpw1..fpw4 (6..9),\n"
-        "         fast/rolz2 (11), lz77 (12), ppmd/ppmdj (14), rolz3/fast15 (15)\n");
+        "         fast/rolz2 (11), lz77 (12), ppmd/ppmdj (14), rolz3/fast15 (15)\n"
+        "Ciphers: square (1), rijndael-128/aes (2), rijndael-192 (3),\n"
+        "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
+    fprintf(stderr,
+        "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
+        "         -m/--method <method>; attached forms (-pPW, --password=PW) work too\n");
 }
 
 int main(int argc, char **argv)
 {
     const char *cmd;
+    const char *val;
     if (argc < 2) { usage(); return 1; }
     cmd = argv[1];
     if (!strcmp(cmd, "create") || !strcmp(cmd, "c") || !strcmp(cmd, "a") || !strcmp(cmd, "add")) {
         int argi = 2;
         int method = 0;
+        int enc_method = 0;
+        const char *password = 0;
         while (argi < argc) {
             const char *a = argv[argi];
-            if (!strcmp(a, "-m") || !strcmp(a, "--method")) {
-                if (argi + 1 >= argc) { usage(); return 1; }
-                method = parse_method(argv[argi + 1]);
-                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", argv[argi + 1]); return 1; }
-                argi += 2;
-            } else if (a[0] == '-' && a[1] == 'm' && a[2]) {
-                method = parse_method(a + 2);
-                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", a + 2); return 1; }
-                argi++;
-            } else if (a[0] == '-') {
-                fprintf(stderr, "rkarc: unknown option '%s'\n", a); return 1;
-            } else break;
+            int r;
+            if (!strcmp(a, "--")) { argi++; break; }
+            if (a[0] != '-' || !a[1]) break;
+            r = opt_take(argc, argv, &argi, "-m", "--method", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) {
+                method = parse_method(val);
+                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", val); return 1; }
+                continue;
+            }
+            r = opt_take(argc, argv, &argi, "-e", "--encrypt", &val);
+            if (r == 0) r = opt_take(argc, argv, &argi, "-e", "--cipher", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) {
+                enc_method = rk_cipher_from_name(val);
+                if (enc_method < 0) { fprintf(stderr, "rkarc: unknown cipher '%s'\n", val); return 1; }
+                continue;
+            }
+            r = opt_take(argc, argv, &argi, "-p", "--password", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) { password = val; continue; }
+            fprintf(stderr, "rkarc: unknown option '%s'\n", a);
+            return 1;
         }
         if (argc - argi < 2) {
             if (argc - argi == 1) fprintf(stderr, "rkarc: no input files\n");
             else usage();
             return 1;
         }
-        return cmd_create(argv[argi], 0, method, argc - argi - 1, argv + argi + 1);
+        if (password && !enc_method) {
+            fprintf(stderr, "rkarc: --password requires --encrypt <cipher>\n");
+            return 1;
+        }
+        return cmd_create(argv[argi], 0, method, enc_method, password,
+                          argc - argi - 1, argv + argi + 1);
     }
     if (!strcmp(cmd, "create-sfx") || !strcmp(cmd, "sfx")) {
         int argi = 2;
         int method = 0;
+        int enc_method = 0;
+        const char *password = 0;
         while (argi < argc) {
             const char *a = argv[argi];
-            if (!strcmp(a, "-m") || !strcmp(a, "--method")) {
-                if (argi + 1 >= argc) { usage(); return 1; }
-                method = parse_method(argv[argi + 1]);
-                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", argv[argi + 1]); return 1; }
-                argi += 2;
-            } else if (a[0] == '-' && a[1] == 'm' && a[2]) {
-                method = parse_method(a + 2);
-                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", a + 2); return 1; }
-                argi++;
-            } else if (a[0] == '-') {
-                fprintf(stderr, "rkarc: unknown option '%s'\n", a); return 1;
-            } else break;
+            int r;
+            if (!strcmp(a, "--")) { argi++; break; }
+            if (a[0] != '-' || !a[1]) break;
+            r = opt_take(argc, argv, &argi, "-m", "--method", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) {
+                method = parse_method(val);
+                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", val); return 1; }
+                continue;
+            }
+            r = opt_take(argc, argv, &argi, "-e", "--encrypt", &val);
+            if (r == 0) r = opt_take(argc, argv, &argi, "-e", "--cipher", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) {
+                enc_method = rk_cipher_from_name(val);
+                if (enc_method < 0) { fprintf(stderr, "rkarc: unknown cipher '%s'\n", val); return 1; }
+                continue;
+            }
+            r = opt_take(argc, argv, &argi, "-p", "--password", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) { password = val; continue; }
+            fprintf(stderr, "rkarc: unknown option '%s'\n", a);
+            return 1;
         }
         if (argc - argi < 3) { usage(); return 1; }
-        return cmd_create(argv[argi], argv[argi + 1], method, argc - argi - 2, argv + argi + 2);
+        if (password && !enc_method) {
+            fprintf(stderr, "rkarc: --password requires --encrypt <cipher>\n");
+            return 1;
+        }
+        return cmd_create(argv[argi], argv[argi + 1], method, enc_method,
+                          password, argc - argi - 2, argv + argi + 2);
     }
-    if (!strcmp(cmd, "extract") || !strcmp(cmd, "x") || !strcmp(cmd, "unpack")) {
+    if (!strcmp(cmd, "extract") || !strcmp(cmd, "x") || !strcmp(cmd, "unpack") ||
+        !strcmp(cmd, "list") || !strcmp(cmd, "l") || !strcmp(cmd, "t") || !strcmp(cmd, "test")) {
+        int listonly = (!strcmp(cmd, "list") || !strcmp(cmd, "l") ||
+                        !strcmp(cmd, "t") || !strcmp(cmd, "test"));
+        int argi = 2;
+        int npos = 0;
+        const char *arcname = 0;
         const char *dest = ".";
-        if (argc < 3) { usage(); return 1; }
-        if (argc >= 4) dest = argv[3];
-        return cmd_extract_or_list(argv[2], dest, 0);
-    }
-    if (!strcmp(cmd, "list") || !strcmp(cmd, "l") || !strcmp(cmd, "t") || !strcmp(cmd, "test")) {
-        if (argc < 3) { usage(); return 1; }
-        return cmd_extract_or_list(argv[2], 0, 1);
+        const char *password = 0;
+        while (argi < argc) {
+            const char *a = argv[argi];
+            int r;
+            if (!strcmp(a, "--")) {
+                argi++;
+                while (argi < argc) {
+                    if (npos == 0) arcname = argv[argi];
+                    else if (npos == 1) dest = argv[argi];
+                    else { fprintf(stderr, "rkarc: too many arguments\n"); return 1; }
+                    npos++;
+                    argi++;
+                }
+                break;
+            }
+            if (a[0] == '-' && a[1]) {
+                r = opt_take(argc, argv, &argi, "-p", "--password", &val);
+                if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+                if (r > 0) { password = val; continue; }
+                fprintf(stderr, "rkarc: unknown option '%s'\n", a);
+                return 1;
+            }
+            if (npos == 0) arcname = a;
+            else if (npos == 1) dest = a;
+            else { fprintf(stderr, "rkarc: too many arguments\n"); return 1; }
+            npos++;
+            argi++;
+        }
+        if (!arcname) { usage(); return 1; }
+        if (listonly && npos > 1) { fprintf(stderr, "rkarc: too many arguments\n"); return 1; }
+        return cmd_extract_or_list(arcname, dest, listonly, password);
     }
     usage();
     return 1;

@@ -214,10 +214,21 @@ Immediately before the volume footer:
 | 40 | 4 | block count |
 | 44 | 4 | reserved (`0`) |
 | 48 | 8 | blocks section offset |
-| 56 | 4 | flags (commonly `0x100`) |
-| 60 | 8 | total archive size |
+| 56 | 4 | flags (bit 0 = encrypted; commonly `0x100` plus feature bits) |
+| 60 | 8 | total archive size (unencrypted archives) |
 
 All section offsets are relative to `volume_start_offset`.
+
+In an encrypted archive the header is extended immediately after the flags
+field, and the `total archive size` moves to the end of the extension.  The
+`u32` body length before and after the header is the full extended length:
+
+- Legacy WinRK 1.14 (unsalted): `u8 method` (1..7), 20-byte verifier,
+  `u64 total_size`; body length `89`.
+- Current WinRK (salted): `u8 method | 0x80`, `keylen` bytes of random salt,
+  20-byte verifier, `u64 total_size`; body length `89 + keylen`.
+
+See "Encryption" below for the method IDs, key derivation and cipher mode.
 
 ### Volume footer (46 bytes)
 
@@ -246,7 +257,62 @@ The 20-byte checksum is SHA-1 over the volume bytes from
 The SHA-1 digest's five 32-bit state words are stored little-endian in the
 footer.
 
-## 2. CRC-32
+## 2. Encryption
+
+Encrypted archives are supported in both the legacy WinRK 1.14 unsalted form
+and the current salted form.  When CD flag bit 0 is set, every data block and
+every metadata section payload is encrypted with a 128-bit block cipher in
+ECB mode.  The frame's stated length is the ciphertext length; the plaintext
+is zero-padded to a multiple of 16 bytes before encryption (so the ciphertext
+length is also a multiple of 16).  Decoders use the stored file/output sizes
+and internal stream framing, ignoring the trailing zero padding.
+
+Encrypted frames use marker `plain_marker | 0x10`:
+
+| Frame | Plain marker(s) | Encrypted marker(s) |
+|---|---|---|
+| Data block | `0xA0` | `0xB0` |
+| Blocks metadata | `0xC2` (legacy `0xA2`) | `0xD2` (legacy `0xB2`) |
+| Fragments metadata | `0xC4` (legacy `0xA4`) | `0xD4` (legacy `0xB4`) |
+| Files metadata | `0xC6` (legacy `0xA6`) | `0xD6` (legacy `0xB6`) |
+
+Cipher method IDs and key lengths (all have a 16-byte block size):
+
+| ID | Cipher | Key bytes |
+|---:|---|---:|
+| 1 | Square | 16 |
+| 2 | Rijndael/AES-128 | 16 |
+| 3 | Rijndael/AES-192 | 24 |
+| 4 | Rijndael/AES-256 | 32 |
+| 5 | Twofish-128 | 16 |
+| 6 | Twofish-192 | 24 |
+| 7 | Twofish-256 | 32 |
+
+### Password conversion and key derivation
+
+The password is converted to little-endian UTF-16 (`UTF-16LE`) bytes without
+a terminator and hashed with SHA-256.  Then 20,000 further SHA-256 rounds are
+performed:
+
+- Legacy WinRK 1.14 (unsalted, method byte 1..7):
+  `H = SHA256(UTF16LE(password))`; repeat 20000 times `H = SHA256(H)`.
+- Current WinRK (salted, method byte `0x80 | id`):
+  `H = SHA256(UTF16LE(password))`; repeat 20000 times
+  `H = SHA256(H || salt)`, where `salt` is `keylen` bytes read from the CD
+  extension.
+
+The cipher key is the first `keylen` bytes of the final `H`.
+
+### Password verifier
+
+WinRK stores a 20-byte verifier in the CD extension.  Start with
+`SHA1(key)` using WinRK's raw SHA-1 output convention: the five standard SHA-1
+state words written as little-endian bytes (equivalent to swapping each
+4-byte word of the standard big-endian SHA-1 digest).  Then repeat 10,000
+times `value = SHA1_raw(value)` over the 20-byte value.  The resulting 20
+bytes must equal the stored verifier; otherwise the password is rejected.
+
+## 3. CRC-32
 
 Fragment CRCs use WinRK's CRC-32 variant:
 
@@ -257,7 +323,7 @@ Fragment CRCs use WinRK's CRC-32 variant:
 
 Stored as a little-endian `u32` in the fragments metadata.
 
-## 3. Self-extracting archive (SFX) wrapper
+## 4. Self-extracting archive (SFX) wrapper
 
 An SFX file is a Windows PE stub executable followed by:
 
@@ -293,7 +359,7 @@ In an SFX:
 - The SHA-1 volume checksum covers only the volume bytes starting at
   `volume_start_offset`.
 
-## 4. Codecs and compression
+## 5. Codecs and compression
 
 ### Fast / LZ77 family (methods 11, 12, 15)
 
@@ -379,9 +445,14 @@ legacy ROLZ (`src/rolzlegdec.c`), legacy BitStream LSB/MSB
 verified against samples in `testdata/legacy_*.rk`. Creation still emits the
 modern WinRK v2 container/profile methods.
 
-## 5. `rkarc` implementation notes
+## 6. `rkarc` implementation notes
 
 - `src/rkarc.c`: container parsing/writing, metadata, CRC/SHA-1, CLI.
+- `src/rkcrypt.c`: SHA-256/SHA-1, WinRK legacy/salted KDFs, password
+  verifier, cipher dispatch and zero-padded ECB helpers.
+- `src/aes_cipher.c`: AES/Rijndael-128/192/256 block cipher.
+- `src/square_cipher.c`: WinRK Square block cipher (method 1).
+- `src/twofish_cipher.c`: Twofish-128/192/256 block cipher.
 - `src/fastdec.c`: FastDecompressor mode 0/1, streaming decoder, metadata
   FastCompressor and Fast helper encoder.
 - `src/fastenc.c`: real match-finding Fast compressor for methods 11/12/15.
@@ -397,5 +468,6 @@ modern WinRK v2 container/profile methods.
 - `testdata/`: WinRK-created method samples (`method05.rk` through
   `method14.rk`), legacy samples (`legacy_rolz.rk`, `legacy_ppmd.rk`,
   `legacy_ppmz.rk`, `legacy_bslsb.rk`, `legacy_bsmsb.rk`,
-  `legacy_store.rk`) and expected raw files (`wrtest.bin`, `wrtest.txt`,
-  `dicttest.txt`).
+  `legacy_store.rk`), encrypted legacy samples (`enc_square.rk`,
+  `enc_rijndael*.rk`, `enc_twofish*.rk`, password `testpass`) and expected
+  raw files (`wrtest.bin`, `wrtest.txt`, `dicttest.txt`).

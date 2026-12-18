@@ -1,8 +1,8 @@
 CC = gcc
 CFLAGS = -std=c89 -pedantic -O2
 
-SRCS = src/rkarc.c src/fastdec.c src/fastenc.c src/fpwdec.c src/pwcmdec.c src/ppmdjdec.c src/rolzlegdec.c src/bslegdec.c src/ppmdlegdec.c
-HDRS = src/fastdec_tables.h src/fastenc.h src/fpwdec_tables.h src/fpwdec.h src/pwcmdec_tables.h src/rolzlegdec.h src/bslegdec.h src/ppmdlegdec.h
+SRCS = src/rkarc.c src/fastdec.c src/fastenc.c src/fpwdec.c src/pwcmdec.c src/ppmdjdec.c src/rolzlegdec.c src/bslegdec.c src/ppmdlegdec.c src/rkcrypt.c src/aes_cipher.c src/square_cipher.c src/twofish_cipher.c
+HDRS = src/fastdec_tables.h src/fastenc.h src/fpwdec_tables.h src/fpwdec.h src/pwcmdec_tables.h src/rolzlegdec.h src/bslegdec.h src/ppmdlegdec.h src/rkcrypt.h src/aes_cipher.h src/square_cipher.h src/twofish_cipher.h
 
 all: rkarc.exe
 
