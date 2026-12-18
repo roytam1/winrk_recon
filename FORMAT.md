@@ -1,0 +1,351 @@
+# WinRK archive format notes
+
+This document summarizes the WinRK `.rk` container and the codecs reverse
+engineered from `WinRK.exe` / `rk_english.sfx` and implemented by `rkarc`.
+
+All multi-byte integers are little-endian unless noted otherwise.
+
+## 1. Volume layout
+
+A normal single-volume archive is a sequence of:
+
+```
+[13-byte volume header]
+[data block frames ...]
+[metadata section frames ...]
+[archive directory header]
+[46-byte volume footer]
+```
+
+### Volume header (13 bytes)
+
+| Offset | Size | Value |
+|---:|---:|---|
+| 0 | 1 | `0xAA` |
+| 1 | 4 | version? `0x00000004` |
+| 5 | 4 | signature `0xDABBAD00` |
+| 9 | 4 | `0x00000004` |
+
+### Data block frames
+
+Each data block is framed as:
+
+```
+0xA0  u32 payload_length  [payload_length bytes]  u32 payload_length
+```
+
+The payload is one of the following.
+
+#### Stored block
+
+```
+u16 outer_type = 0x0000
+raw file bytes
+```
+
+#### Generic compressed block
+
+```
+u16 outer_type = 0x0001
+u8  inner_method
+...
+```
+
+The remainder of the inner header depends on the method:
+
+| Method | Name / profile | Header after outer u16 | Header size after outer u16 |
+|---:|---|---|---:|
+| 5 | PWCM | `u8 method=5`, `u32 mem`, stream | 5 + stream |
+| 6..9 | FPW1..FPW4 | `u8 method`, `u32 mem`, stream | 5 + stream |
+| 11 | Fast/ROLZ2 (mode 0, hash) | `u8 method=11`, `u32 mem`, `u8 a5`, stream | 6 + stream |
+| 12 | LZ77 (mode 0, no hash) | `u8 method=12`, `u32 mem`, `u8 a5`, stream | 6 + stream |
+| 14 | PPMdJ | usually wrapped by text handler, see below | |
+| 15 | Fast/ROLZ3 (mode 1) | `u8 method=15`, `u32 mem`, stream (no `a5`) | 5 + stream |
+
+For methods 6..9 the `mem` value written by WinRK profiles is normally
+`0x01000000`; for methods 11/12/15 the encoded profiles use values derived
+from the profile memory setting and `a5` is typically `8`.
+
+#### Text-wrapped compressed block (outer types 2/3/4)
+
+Text profiles using PPMdJ write an outer block whose type is one of `2`, `3`,
+or `4` (`rkRK_TextDecompressHandler`):
+
+```
+u16 outer_type (2, 3 or 4)
+u8  inner_method = 14
+u16 packed_header
+u8  flags
+u32 fragment_count
+... fragment descriptors / optional side streams ...
+[PPMdJ arithmetic stream]
+```
+
+`packed_header`:
+
+```
+mem_bytes = ((packed_header & 0x3FF) + 1) << 20
+order     = ((packed_header >> 10) & 0xF) + 1
+```
+
+For example `13 2C` (LE `0x2C13`) means 20 MB memory and model order 12.
+
+`flags` bits observed/used:
+
+- bit 0: compressed fragment descriptors / side-channel streams present
+- bit 1: text decoding behavior
+- bit 2: punctuation/text behavior
+- bit 3: custom charset ranges (not implemented by `rkarc`)
+
+For each fragment when bit 0 is set there is a descriptor byte (high bit
+indicates compressed), followed by counts/stream lengths and optional
+side-channel bytes, then two auxiliary-stream byte counts. The main PPMdJ
+stream follows the optional side streams. `rkarc` supports the normal
+single-fragment layout without external `.rkdict` dictionaries or custom
+charsets.
+
+### Metadata section frames
+
+Sections use the same framing convention with distinct markers:
+
+```
+marker  u32 compressed_length  [compressed_length bytes]  u32 compressed_length
+```
+
+| Marker | Contents |
+|---|---|
+| `0xC2` | blocks metadata |
+| `0xC4` | fragments metadata |
+| `0xC6` | files metadata |
+
+The compressed payload is a WinRK FastCompressor arithmetic stream decoded with
+`mem = 0x400000`, `mode = 0`, `a5 = 8`, `has_hash = 1`.
+
+#### Varint encoding
+
+Metadata values use the WinRK variable-length integer encoding.
+
+`varint32` (first byte determines length):
+
+- `< 0x80`: 1 byte, value `0xxxxxxx`
+- `< 0x4000`: 2 bytes, `10xxxxxx` + low 8 bits
+- `< 0x200000`: 3 bytes, `110xxxxx` + 16 bits
+- `< 0x10000000`: 4 bytes, `1110xxxx` + 24 bits
+- otherwise: `0xF0` + 4 bytes (big-endian payload bits)
+
+`varint64` uses the same short forms for values with high dword zero and
+extends the leading-byte prefix family:
+
+- `0xF0..0xF7`: high 3 bits in prefix, then 4 bytes of low dword
+- `0xF8..0xFB`: prefix + 1 high byte + 4 low bytes
+- `0xFC..0xFD`: prefix + 2 high bytes + 4 low bytes
+- `0xFE`: 2-byte high prefix (1 bit) + 2 high bytes + 4 low bytes
+- `0xFF`: 4 high bytes + 4 low bytes
+
+#### Files section (`0xC6`)
+
+In order:
+
+1. One NUL-terminated filename string per file.
+2. One `varint32` file attribute per file (DOS attributes, archive bit
+   `0x20` is normally set).
+3. Four bytes per file: big-endian DOS/WinRK date word and time word:
+   - date = days since 1980-01-01
+   - time = seconds since midnight / 2
+4. One `varint64` file size per file.
+
+#### Fragments section (`0xC4`)
+
+Fragment assignment is encoded as grouped runs:
+
+```
+while assigned < fragment_count:
+    file_delta = varint32
+    file_index = last_file_index + file_delta
+    offset_inside_file = 0
+    loop:
+        fragment_index = varint32
+        fragment_size  = varint64
+        if fragment_size == 0:
+            fragment covers the rest of the file
+            break run
+        else:
+            fragment covers fragment_size bytes from offset_inside_file
+            offset_inside_file += fragment_size
+```
+
+Then, in separate passes over all fragments:
+
+1. `varint32` block-index deltas (cumulative).
+2. Packed flag bytes, two fragments per byte:
+   - even fragment flags = `(byte & 7) << 5`
+   - odd fragment flags = `(byte & 0x38) << 2`
+3. One `varint64` field (`field24`) per fragment (WinRK stores file size
+   here for our created archives).
+4. Four-byte `u32` little-endian CRC-32 per non-empty fragment.
+
+#### Blocks section (`0xC2`)
+
+1. One `varint32` field0 per block (usually `0`).
+2. One `varint64` block offset per block, relative to the volume start.
+
+### Archive directory header (CD)
+
+Immediately before the volume footer:
+
+```
+0xCD  u32 68  [68-byte header]  u32 68
+```
+
+68-byte header:
+
+| Offset | Size | Meaning |
+|---:|---:|---|
+| 0 | 2 | creation date word |
+| 2 | 2 | creation time word |
+| 4 | 2 | `0x0301` |
+| 6 | 2 | format version `0x0300` |
+| 8 | 4 | file count |
+| 12 | 4 | reserved (`0`) |
+| 16 | 8 | files section offset |
+| 24 | 4 | fragment count |
+| 28 | 4 | reserved (`0`) |
+| 32 | 8 | fragments section offset |
+| 40 | 4 | block count |
+| 44 | 4 | reserved (`0`) |
+| 48 | 8 | blocks section offset |
+| 56 | 4 | flags (commonly `0x100`) |
+| 60 | 8 | total archive size |
+
+All section offsets are relative to `volume_start_offset`.
+
+### Volume footer (46 bytes)
+
+| Offset | Size | Meaning |
+|---:|---:|---|
+| 0 | 1 | `0xAC` |
+| 1 | 4 | `32` |
+| 5 | 8 | `volume_start_offset` |
+| 13 | 4 | volume index (0 for single volume) |
+| 17 | 20 | SHA-1 volume checksum |
+| 37 | 4 | `32` |
+| 41 | 5 | `02 00 00 52 4B` (`..RK`) |
+
+The trailing 9 bytes are used by readers to find the footer: read the `u32`
+`32` at `EOF-9`, then step backwards `32+9` bytes from after that dword to
+reach the footer start.
+
+### Volume checksum
+
+The 20-byte checksum is SHA-1 over the volume bytes from
+`volume_start_offset` to EOF, with:
+
+- the 20-byte footer checksum field zeroed, and
+- the CD header's 8-byte `total archive size` field zeroed.
+
+The SHA-1 digest's five 32-bit state words are stored little-endian in the
+footer.
+
+## 2. CRC-32
+
+Fragment CRCs use WinRK's CRC-32 variant:
+
+- MSB-first bit processing
+- polynomial `0x04C11DB7`
+- initial value `0xFFFFFFFF`
+- final XOR `0xFFFFFFFF`
+
+Stored as a little-endian `u32` in the fragments metadata.
+
+## 3. Self-extracting archive (SFX) wrapper
+
+An SFX file is a Windows PE stub executable followed by:
+
+```
+[PE stub]
+[varint32 config_length][config bytes]
+[WinRK volume]
+```
+
+The stub is `rk_english.sfx` for this archive format. Its config block starts
+at the PE overlay (the first byte after the maximum end of all PE sections).
+
+`config bytes`:
+
+```
+u8 flags
+NUL-terminated destination directory string (default "." or absolute path)
+NUL-terminated post-extraction command string (may be empty)
+```
+
+Flags:
+
+- bit 0: overwrite existing files
+- bit 1: extract full pathnames
+- bit 2: auto-start extraction
+
+In an SFX:
+
+- `volume_start_offset` in the footer is the absolute file offset of the
+  volume header (`0xAA`).
+- All CD section offsets and block offsets remain relative to
+  `volume_start_offset`.
+- The SHA-1 volume checksum covers only the volume bytes starting at
+  `volume_start_offset`.
+
+## 4. Codecs and compression
+
+### Fast / LZ77 family (methods 11, 12, 15)
+
+The Fast codec is an adaptive arithmetic coder using 11-bit probabilities
+(2048 scale) and a ring history buffer with sliding window. Its decoded token
+stream supports literal bytes, cached one-byte matches, recent-distance
+matches, hash-chain matches, and predictor residuals. The block header selects:
+
+- method 11: mode 0, hash history enabled
+- method 12: mode 0, no hash history
+- method 15: mode 1 with a separate adaptive secondary context model
+
+Metadata sections always use mode 0 with `mem=0x400000`, `a5=8`, and hash
+enabled.
+
+### FPW (methods 6..9 / FPW1..FPW4)
+
+FPW uses an arithmetic-coded LZ/context model with:
+
+- literal tokens,
+- context-history match tokens,
+- cached repeat-distance match tokens,
+- separate model profiles selected by method number 6..9.
+
+The `mem` field in the block header configures model/history sizing; the
+WinRK profiles tested use `0x01000000`.
+
+### PWCM (method 5)
+
+PWCM is a context-mixing model with match-aware context/hash predictors. It
+does not use a separate byte-oriented LZ token stream; match prediction is
+folded into the bit probabilities of the arithmetic coder. The block header
+contains method `5` and a `u32` memory parameter.
+
+### PPMdJ + text handler (method 14, outer block 2/3/4)
+
+PPMdJ is an adaptive PPM-style symbol model (context orders up to the order
+stored in the compact header) with range coding and exclusion. For text
+profiles it is wrapped by the WinRK text handler. The wrapper stores fragment
+metadata, optional side-channel formatting streams, and the main PPMdJ
+arithmetic stream. Custom external dictionaries (`.rkdict`) and custom
+charsets are outside `rkarc`'s current implementation.
+
+## 5. `rkarc` implementation notes
+
+- `src/rkarc.c`: container parsing/writing, metadata, CRC/SHA-1, CLI.
+- `src/fastdec.c`: FastDecompressor mode 0/1, streaming decoder, metadata
+  FastCompressor and Fast helper encoder.
+- `src/fastenc.c`: real match-finding Fast compressor for methods 11/12/15.
+- `src/fpwdec.c`: FPW decompressor and match-finding compressor (methods 6..9).
+- `src/pwcmdec.c`: PWCM decompressor and context-mixing compressor (method 5).
+- `src/ppmdjdec.c`: PPMdJ model + WinRK text-handler decompressor and adaptive
+  PPM model compressor (method 14).
+- `testdata/`: WinRK-created method samples (`method05.rk` through
+  `method14.rk`) and expected raw files.

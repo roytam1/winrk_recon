@@ -1,0 +1,1246 @@
+/*
+ * rkarc.c - WinRK (.rk) archive creator and extractor
+ * C89 source, suitable for MinGW gcc and Microsoft Visual C++ 6.0.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+
+typedef struct { u32 lo, hi; } U64;
+
+/* from fastdec.c */
+extern void *rc_dec_open(const unsigned char *in, unsigned int inlen,
+                         unsigned int mem, int mode, unsigned int a5, int has_hash);
+extern int rc_dec_read(void *h, unsigned char *buf, unsigned int n);
+extern void rc_dec_close(void *h);
+extern unsigned char *rc_meta_compress(const unsigned char *data, unsigned int n,
+                                       unsigned int *outn);
+extern int fpw_decompress(const unsigned char *payload, unsigned int len,
+                          unsigned char *out, unsigned int outlen);
+extern int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
+                                unsigned char *out, unsigned int outlen);
+extern int pwcm_decompress(const unsigned char *payload, unsigned int len,
+                           unsigned char *out, unsigned int outlen);
+extern unsigned char *pwcm_compress(const unsigned char *in, unsigned int inlen,
+                                    unsigned int *outlen);
+extern unsigned char *fpw_compress(int method, const unsigned char *in,
+                                   unsigned int inlen, unsigned int *outlen);
+extern unsigned char *ppmd_text_compress(const unsigned char *in,
+                                         unsigned int inlen, unsigned int *outlen);
+extern unsigned char *fast_compress(int method, const unsigned char *in,
+                                    unsigned int inlen, unsigned int *outlen);
+
+static void *xmalloc(size_t n)
+{
+    void *p = malloc(n ? n : 1);
+    if (!p) { fprintf(stderr, "rkarc: out of memory\n"); exit(1); }
+    return p;
+}
+static void *xrealloc(void *p, size_t n)
+{
+    void *q = realloc(p, n ? n : 1);
+    if (!q) { fprintf(stderr, "rkarc: out of memory\n"); exit(1); }
+    return q;
+}
+static char *xstrdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = (char*)xmalloc(n);
+    memcpy(p, s, n);
+    return p;
+}
+
+/* ---------------- little endian file helpers ---------------- */
+static void fput16le(FILE *f, u16 v)
+{
+    fputc(v & 0xFF, f);
+    fputc((v >> 8) & 0xFF, f);
+}
+static void fput32le(FILE *f, u32 v)
+{
+    fputc(v & 0xFF, f);
+    fputc((v >> 8) & 0xFF, f);
+    fputc((v >> 16) & 0xFF, f);
+    fputc((v >> 24) & 0xFF, f);
+}
+static void fput64le(FILE *f, U64 v)
+{
+    fput32le(f, v.lo);
+    fput32le(f, v.hi);
+}
+static u32 get32le(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+static U64 get64le(const u8 *p)
+{
+    U64 v;
+    v.lo = get32le(p);
+    v.hi = get32le(p + 4);
+    return v;
+}
+
+static int u64_is_zero(U64 a) { return a.lo == 0 && a.hi == 0; }
+static U64 u64_add(U64 a, U64 b)
+{
+    U64 r;
+    r.lo = a.lo + b.lo;
+    r.hi = a.hi + b.hi + (r.lo < a.lo);
+    return r;
+}
+static U64 u64_sub(U64 a, U64 b)
+{
+    U64 r;
+    r.lo = a.lo - b.lo;
+    r.hi = a.hi - b.hi - (a.lo < b.lo);
+    return r;
+}
+
+/* ---------------- CRC32 (MSB-first, polynomial 04C11DB7) ---------------- */
+typedef struct { u32 v; } RkCrc;
+static void crc_init(RkCrc *c) { c->v = 0xFFFFFFFFu; }
+static void crc_update(RkCrc *c, const u8 *p, u32 n)
+{
+    u32 v = c->v;
+    u32 i;
+    int b;
+    for (i = 0; i < n; i++) {
+        v ^= ((u32)p[i]) << 24;
+        for (b = 0; b < 8; b++) {
+            if (v & 0x80000000u) v = (v << 1) ^ 0x04C11DB7u;
+            else v <<= 1;
+        }
+    }
+    c->v = v;
+}
+static u32 crc_final(RkCrc *c) { return c->v ^ 0xFFFFFFFFu; }
+
+/* ---------------- SHA-1 ---------------- */
+typedef struct {
+    u32 st[5];
+    u32 cnt_lo, cnt_hi; /* number of bytes */
+    u8 buf[64];
+    u32 buflen;
+} Sha1;
+
+static u32 rol32(u32 x, int n) { return (x << n) | (x >> (32 - n)); }
+
+static void sha1_init(Sha1 *s)
+{
+    s->st[0] = 0x67452301u;
+    s->st[1] = 0xEFCDAB89u;
+    s->st[2] = 0x98BADCFEu;
+    s->st[3] = 0x10325476u;
+    s->st[4] = 0xC3D2E1F0u;
+    s->cnt_lo = s->cnt_hi = 0;
+    s->buflen = 0;
+}
+static void sha1_block(Sha1 *s, const u8 *p)
+{
+    u32 w[80];
+    u32 a, b, c, d, e, f, k, t;
+    int i;
+    for (i = 0; i < 16; i++) {
+        w[i] = ((u32)p[i*4] << 24) | ((u32)p[i*4+1] << 16) |
+               ((u32)p[i*4+2] << 8) | (u32)p[i*4+3];
+    }
+    for (i = 16; i < 80; i++)
+        w[i] = rol32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+    a = s->st[0]; b = s->st[1]; c = s->st[2]; d = s->st[3]; e = s->st[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+        else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+        t = rol32(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = rol32(b, 30); b = a; a = t;
+    }
+    s->st[0] += a; s->st[1] += b; s->st[2] += c; s->st[3] += d; s->st[4] += e;
+}
+static void sha1_update(Sha1 *s, const u8 *p, u32 n)
+{
+    u32 old = s->cnt_lo;
+    s->cnt_lo += n;
+    if (s->cnt_lo < old) s->cnt_hi++;
+    while (n > 0) {
+        u32 take = 64 - s->buflen;
+        if (take > n) take = n;
+        memcpy(s->buf + s->buflen, p, take);
+        s->buflen += take;
+        p += take;
+        n -= take;
+        if (s->buflen == 64) {
+            sha1_block(s, s->buf);
+            s->buflen = 0;
+        }
+    }
+}
+static void sha1_final(Sha1 *s)
+{
+    u32 bit_lo, bit_hi;
+    u8 pad[72];
+    u32 padlen;
+    bit_lo = s->cnt_lo << 3;
+    bit_hi = (s->cnt_hi << 3) | (s->cnt_lo >> 29);
+    memset(pad, 0, sizeof(pad));
+    pad[0] = 0x80;
+    {
+        u32 rem = s->buflen;
+        u32 padbytes = (rem < 56) ? (56 - rem) : (120 - rem);
+        padlen = padbytes + 8;
+        pad[padbytes + 0] = (u8)(bit_hi >> 24);
+        pad[padbytes + 1] = (u8)(bit_hi >> 16);
+        pad[padbytes + 2] = (u8)(bit_hi >> 8);
+        pad[padbytes + 3] = (u8)(bit_hi);
+        pad[padbytes + 4] = (u8)(bit_lo >> 24);
+        pad[padbytes + 5] = (u8)(bit_lo >> 16);
+        pad[padbytes + 6] = (u8)(bit_lo >> 8);
+        pad[padbytes + 7] = (u8)(bit_lo);
+        sha1_update(s, pad, padlen);
+    }
+}
+
+/* ---------------- time helpers ---------------- */
+static int days_from_civil(int y, int m, int d)
+{
+    int era, yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static u16 rk_date_word(const SYSTEMTIME *st)
+{
+    int days = days_from_civil(st->wYear, st->wMonth, st->wDay)
+             - days_from_civil(1980, 1, 1);
+    if (days < 0) days = 0;
+    if (days > 65535) days = 65535;
+    return (u16)days;
+}
+static u16 rk_time_word(const SYSTEMTIME *st)
+{
+    u32 sec = (u32)st->wHour * 3600u + (u32)st->wMinute * 60u + (u32)st->wSecond;
+    sec >>= 1;
+    if (sec > 65535) sec = 65535;
+    return (u16)sec;
+}
+
+/* ---------------- growable byte buffer ---------------- */
+typedef struct {
+    u8 *p;
+    u32 len, cap;
+} MBuf;
+static void mb_init(MBuf *b) { b->p = 0; b->len = 0; b->cap = 0; }
+static void mb_free(MBuf *b) { free(b->p); b->p = 0; b->len = b->cap = 0; }
+static void mb_reserve(MBuf *b, u32 extra)
+{
+    u32 need = b->len + extra;
+    if (need > b->cap) {
+        u32 nc = b->cap ? b->cap * 2 : 256;
+        while (nc < need) nc *= 2;
+        b->p = (u8*)xrealloc(b->p, nc);
+        b->cap = nc;
+    }
+}
+static void mb_putc(MBuf *b, int c)
+{
+    mb_reserve(b, 1);
+    b->p[b->len++] = (u8)c;
+}
+static void mb_putmem(MBuf *b, const void *p, u32 n)
+{
+    if (!n) return;
+    mb_reserve(b, n);
+    memcpy(b->p + b->len, p, n);
+    b->len += n;
+}
+static void mb_var32(MBuf *b, u32 v)
+{
+    if (v < 0x80u) {
+        mb_putc(b, (int)v);
+    } else if (v < 0x4000u) {
+        mb_putc(b, (int)((v >> 8) | 0x80u));
+        mb_putc(b, (int)(v & 0xFF));
+    } else if (v < 0x200000u) {
+        mb_putc(b, (int)((v >> 16) | 0xC0u));
+        mb_putc(b, (int)((v >> 8) & 0xFF));
+        mb_putc(b, (int)(v & 0xFF));
+    } else if (v < 0x10000000u) {
+        mb_putc(b, (int)((v >> 24) | 0xE0u));
+        mb_putc(b, (int)((v >> 16) & 0xFF));
+        mb_putc(b, (int)((v >> 8) & 0xFF));
+        mb_putc(b, (int)(v & 0xFF));
+    } else {
+        mb_putc(b, 0xF0);
+        mb_putc(b, (int)((v >> 24) & 0xFF));
+        mb_putc(b, (int)((v >> 16) & 0xFF));
+        mb_putc(b, (int)((v >> 8) & 0xFF));
+        mb_putc(b, (int)(v & 0xFF));
+    }
+}
+static void mb_var64(MBuf *b, U64 v)
+{
+    if (v.hi == 0) {
+        if (v.lo < 0x80u) { mb_putc(b, (int)v.lo); return; }
+        if (v.lo < 0x4000u) {
+            mb_putc(b, (int)((v.lo >> 8) | 0x80u));
+            mb_putc(b, (int)(v.lo & 0xFF));
+            return;
+        }
+        if (v.lo < 0x200000u) {
+            mb_putc(b, (int)((v.lo >> 16) | 0xC0u));
+            mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+            mb_putc(b, (int)(v.lo & 0xFF));
+            return;
+        }
+        if (v.lo < 0x10000000u) {
+            mb_putc(b, (int)((v.lo >> 24) | 0xE0u));
+            mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+            mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+            mb_putc(b, (int)(v.lo & 0xFF));
+            return;
+        }
+        mb_putc(b, 0xF0);
+        mb_putc(b, (int)((v.lo >> 24) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+        mb_putc(b, (int)(v.lo & 0xFF));
+        return;
+    }
+    if (v.hi < 8u) {
+        mb_putc(b, (int)(0xF0u | (v.hi & 0x0F)));
+        mb_putc(b, (int)((v.lo >> 24) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+        mb_putc(b, (int)(v.lo & 0xFF));
+    } else if (v.hi < 1024u) {
+        mb_putc(b, (int)(0xF8u | ((v.hi >> 8) & 0x03u)));
+        mb_putc(b, (int)(v.hi & 0xFF));
+        mb_putc(b, (int)((v.lo >> 24) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+        mb_putc(b, (int)(v.lo & 0xFF));
+    } else if (v.hi < 0x20000u) {
+        mb_putc(b, (int)(0xFCu | ((v.hi >> 16) & 0x03u)));
+        mb_putc(b, (int)((v.hi >> 8) & 0xFF));
+        mb_putc(b, (int)(v.hi & 0xFF));
+        mb_putc(b, (int)((v.lo >> 24) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+        mb_putc(b, (int)(v.lo & 0xFF));
+    } else if (v.hi < 0x1000000u) {
+        mb_putc(b, 0xFE);
+        mb_putc(b, (int)((v.hi >> 16) & 0xFF));
+        mb_putc(b, (int)((v.hi >> 8) & 0xFF));
+        mb_putc(b, (int)(v.hi & 0xFF));
+        mb_putc(b, (int)((v.lo >> 24) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+        mb_putc(b, (int)(v.lo & 0xFF));
+    } else {
+        mb_putc(b, 0xFF);
+        mb_putc(b, (int)((v.hi >> 24) & 0xFF));
+        mb_putc(b, (int)((v.hi >> 16) & 0xFF));
+        mb_putc(b, (int)((v.hi >> 8) & 0xFF));
+        mb_putc(b, (int)(v.hi & 0xFF));
+        mb_putc(b, (int)((v.lo >> 24) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 16) & 0xFF));
+        mb_putc(b, (int)((v.lo >> 8) & 0xFF));
+        mb_putc(b, (int)(v.lo & 0xFF));
+    }
+}
+
+/* ---------------- metadata reader ---------------- */
+typedef struct {
+    void *dec;
+    int err;
+} Sec;
+static int sec_getc(Sec *s)
+{
+    u8 c;
+    if (s->err) return 0;
+    if (rc_dec_read(s->dec, &c, 1) != 1) { s->err = 1; return 0; }
+    return (int)c;
+}
+static void sec_bytes(Sec *s, u8 *dst, u32 n)
+{
+    u32 i;
+    for (i = 0; i < n; i++) dst[i] = (u8)sec_getc(s);
+}
+static u32 sec_var32(Sec *s)
+{
+    int b0 = sec_getc(s);
+    int b1, b2, b3;
+    if (b0 < 0x80) return (u32)b0;
+    if (b0 < 0xC0) { b1 = sec_getc(s); return (((u32)(b0 & 0x3F)) << 8) | (u32)(b1 & 0xFF); }
+    if (b0 < 0xE0) {
+        b1 = sec_getc(s); b2 = sec_getc(s);
+        return (((u32)(b0 & 0x1F)) << 16) | (((u32)(b1 & 0xFF)) << 8) | (u32)(b2 & 0xFF);
+    }
+    if (b0 < 0xF0) {
+        b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s);
+        return (((u32)(b0 & 0x0F)) << 24) | (((u32)(b1 & 0xFF)) << 16) |
+               (((u32)(b2 & 0xFF)) << 8) | (u32)(b3 & 0xFF);
+    }
+    if (b0 == 0xF0) {
+        b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s);
+        {
+            int b4 = sec_getc(s);
+            return (((u32)(b1 & 0xFF)) << 24) | (((u32)(b2 & 0xFF)) << 16) |
+                   (((u32)(b3 & 0xFF)) << 8) | (u32)(b4 & 0xFF);
+        }
+    }
+    return 0;
+}
+static U64 sec_var64(Sec *s)
+{
+    int b0 = sec_getc(s);
+    int b1, b2, b3, b4, b5, b6, b7;
+    U64 v;
+    v.lo = v.hi = 0;
+    if (b0 < 0x80) { v.lo = (u32)b0; return v; }
+    if (b0 < 0xC0) {
+        b1 = sec_getc(s);
+        v.lo = (((u32)(b0 & 0x3F)) << 8) | (u32)(b1 & 0xFF);
+        return v;
+    }
+    if (b0 < 0xE0) {
+        b1 = sec_getc(s); b2 = sec_getc(s);
+        v.lo = (((u32)(b0 & 0x1F)) << 16) | (((u32)(b1 & 0xFF)) << 8) | (u32)(b2 & 0xFF);
+        return v;
+    }
+    if (b0 < 0xF0) {
+        b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s);
+        v.lo = (((u32)(b0 & 0x0F)) << 24) | (((u32)(b1 & 0xFF)) << 16) |
+               (((u32)(b2 & 0xFF)) << 8) | (u32)(b3 & 0xFF);
+        return v;
+    }
+    if (b0 < 0xF8) {
+        b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s); b4 = sec_getc(s);
+        v.hi = (u32)(b0 & 0x0F);
+        v.lo = (((u32)(b1 & 0xFF)) << 24) | (((u32)(b2 & 0xFF)) << 16) |
+               (((u32)(b3 & 0xFF)) << 8) | (u32)(b4 & 0xFF);
+        return v;
+    }
+    if (b0 < 0xFC) {
+        b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s); b4 = sec_getc(s); b5 = sec_getc(s);
+        v.hi = (((u32)(b0 & 0x03)) << 8) | (u32)(b1 & 0xFF);
+        v.lo = (((u32)(b2 & 0xFF)) << 24) | (((u32)(b3 & 0xFF)) << 16) |
+               (((u32)(b4 & 0xFF)) << 8) | (u32)(b5 & 0xFF);
+        return v;
+    }
+    if (b0 < 0xFE) {
+        b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s);
+        b4 = sec_getc(s); b5 = sec_getc(s); b6 = sec_getc(s);
+        v.hi = (((u32)(b0 & 0x01)) << 16) | (((u32)(b1 & 0xFF)) << 8) | (u32)(b2 & 0xFF);
+        v.lo = (((u32)(b3 & 0xFF)) << 24) | (((u32)(b4 & 0xFF)) << 16) |
+               (((u32)(b5 & 0xFF)) << 8) | (u32)(b6 & 0xFF);
+        return v;
+    }
+    b1 = sec_getc(s); b2 = sec_getc(s); b3 = sec_getc(s); b4 = sec_getc(s);
+    b5 = sec_getc(s); b6 = sec_getc(s); b7 = sec_getc(s);
+    if (b0 == 0xFF) {
+        v.hi = (((u32)(b1 & 0xFF)) << 24) | (((u32)(b2 & 0xFF)) << 16) |
+               (((u32)(b3 & 0xFF)) << 8) | (u32)(b4 & 0xFF);
+        v.lo = (((u32)(b5 & 0xFF)) << 24) | (((u32)(b6 & 0xFF)) << 16) |
+               (((u32)(b7 & 0xFF)) << 8) | (u32)(sec_getc(s) & 0xFF);
+    }
+    return v;
+}
+
+/* ---------------- archive structures ---------------- */
+typedef struct {
+    char *name;
+    u32 attr;
+    u8 t4[4];
+    U64 size;
+    u32 crc;
+} RkFile;
+
+typedef struct {
+    u32 file;
+    u32 block;
+    U64 start;
+    U64 size;
+    U64 field24;
+    u32 crc;
+    u8 flags;
+} RkFrag;
+
+typedef struct {
+    u32 field0;
+    U64 offset;
+} RkBlock;
+
+/* ---------------- create ---------------- */
+static int write_section(FILE *out, u8 marker, const MBuf *raw)
+{
+    u32 clen = 0;
+    u8 *comp = rc_meta_compress(raw->p, raw->len, &clen);
+    if (!comp && clen) return 0;
+    fputc(marker, out);
+    fput32le(out, clen);
+    if (clen && fwrite(comp, 1, clen, out) != clen) { free(comp); return 0; }
+    fput32le(out, clen);
+    free(comp);
+    return 1;
+}
+
+static int parse_method(const char *s)
+{
+    if (!strcmp(s, "store") || !strcmp(s, "stored") || !strcmp(s, "0")) return 0;
+    if (!strcmp(s, "pwcm") || !strcmp(s, "5")) return 5;
+    if (!strcmp(s, "fpw1") || !strcmp(s, "6")) return 6;
+    if (!strcmp(s, "fpw2") || !strcmp(s, "7")) return 7;
+    if (!strcmp(s, "fpw3") || !strcmp(s, "8")) return 8;
+    if (!strcmp(s, "fpw4") || !strcmp(s, "9")) return 9;
+    if (!strcmp(s, "fast") || !strcmp(s, "rolz2") || !strcmp(s, "11")) return 11;
+    if (!strcmp(s, "lz77") || !strcmp(s, "12")) return 12;
+    if (!strcmp(s, "ppmd") || !strcmp(s, "ppmdj") || !strcmp(s, "14")) return 14;
+    if (!strcmp(s, "rolz3") || !strcmp(s, "fast15") || !strcmp(s, "15")) return 15;
+    return -1;
+}
+
+static int cmd_create(const char *arcname, const char *sfx_template, int method,
+                      int nfiles, char **names)
+{
+    FILE *out;
+    RkFile *files;
+    U64 *blockoff;
+    u32 i;
+    int argi;
+    U64 total_size;
+    U64 cd_size_pos, hash_pos, base_offset;
+    MBuf bblk, bfrag, bfile;
+    U64 off_blocks, off_frags, off_files;
+    SYSTEMTIME now;
+    u16 nowdate, nowtime;
+    int ok = 0;
+
+    files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
+    blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
+    memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
+
+    for (argi = 0; argi < nfiles; argi++) {
+        const char *path = names[argi];
+        WIN32_FIND_DATAA fd;
+        HANDLE hf;
+        u32 szlo, szhi;
+
+        hf = FindFirstFileA(path, &fd);
+        if (hf == INVALID_HANDLE_VALUE) {
+            fprintf(stderr, "rkarc: cannot find '%s'\n", path);
+            goto done;
+        }
+        FindClose(hf);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            fprintf(stderr, "rkarc: '%s' is a directory\n", path);
+            goto done;
+        }
+        files[argi].size.lo = fd.nFileSizeLow;
+        files[argi].size.hi = fd.nFileSizeHigh;
+        files[argi].attr = fd.dwFileAttributes ? (fd.dwFileAttributes & 0xFFFFu) | 0x20u : 0x20u;
+        {
+            SYSTEMTIME st;
+            u16 dw, tw;
+            FileTimeToSystemTime(&fd.ftLastWriteTime, &st);
+            dw = rk_date_word(&st);
+            tw = rk_time_word(&st);
+            files[argi].t4[0] = (u8)(dw >> 8);
+            files[argi].t4[1] = (u8)(dw & 0xFF);
+            files[argi].t4[2] = (u8)(tw >> 8);
+            files[argi].t4[3] = (u8)(tw & 0xFF);
+        }
+        /* store path: convert '/' to '\', strip leading .\ and drive/root */
+        {
+            const char *s = path;
+            char *d;
+            size_t k;
+            int absolute = 0;
+            if (s[0] && s[1] == ':') { s += 2; absolute = 1; }
+            if (*s == '\\' || *s == '/') absolute = 1;
+            if (absolute) {
+                const char *base = s;
+                while (*s) {
+                    if (*s == '\\' || *s == '/') base = s + 1;
+                    s++;
+                }
+                s = base;
+            } else {
+                while (*s == '\\' || *s == '/') s++;
+                if (s[0] == '.' && (s[1] == '\\' || s[1] == '/')) s += 2;
+                while (s[0] == '.' && s[1] == '\\') s += 2;
+            }
+            d = xstrdup(s);
+            for (k = 0; d[k]; k++) if (d[k] == '/') d[k] = '\\';
+            files[argi].name = d;
+        }
+        szlo = files[argi].size.lo;
+        szhi = files[argi].size.hi;
+        if (szhi != 0 || szlo > 0xFFFFFFFCu) {
+            fprintf(stderr, "rkarc: file too large: '%s'\n", path);
+            goto done;
+        }
+    }
+
+    out = fopen(arcname, "w+b");
+    if (!out) {
+        fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
+        goto done;
+    }
+
+    base_offset.lo = 0;
+    base_offset.hi = 0;
+    if (sfx_template) {
+        FILE *tf = fopen(sfx_template, "rb");
+        u8 cbuf[16384];
+        size_t got;
+        long pos;
+        if (!tf) { fclose(out); fprintf(stderr, "rkarc: cannot open SFX template '%s'\n", sfx_template); goto done; }
+        while ((got = fread(cbuf, 1, sizeof(cbuf), tf)) > 0) {
+            if (fwrite(cbuf, 1, got, out) != got) { fclose(tf); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done; }
+        }
+        if (ferror(tf)) { fclose(tf); fclose(out); fprintf(stderr, "rkarc: read error\n"); goto done; }
+        fclose(tf);
+        /* SFX configuration block: varint length 4, flags 0, destination ".", empty command */
+        fputc(4, out);
+        fputc(0, out);
+        fputc('.', out);
+        fputc(0, out);
+        fputc(0, out);
+        pos = ftell(out);
+        if (pos < 0) { fclose(out); goto done; }
+        base_offset.lo = (u32)pos;
+    }
+
+    /* volume header (13 bytes) */
+    fputc(0xAA, out);
+    fput32le(out, 4);
+    fput32le(out, 0xDABBAD00u);
+    fput32le(out, 4);
+
+    /* data blocks, one block per file */
+    for (i = 0; i < (u32)nfiles; i++) {
+        FILE *in;
+        RkCrc crc;
+        u8 buf[65536];
+        u32 payload_len;
+        u32 total_read = 0;
+        long pos;
+        crc_init(&crc);
+        if (method == 0) {
+            if (ftell(out) < 0) { fclose(out); goto done; }
+            pos = ftell(out);
+            blockoff[i].lo = (u32)pos - base_offset.lo;
+            blockoff[i].hi = 0;
+            payload_len = files[i].size.lo + 2;
+            fputc(0xA0, out);
+            fput32le(out, payload_len);
+            fputc(0, out);
+            fputc(0, out);
+            in = fopen(names[i], "rb");
+            if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
+            while (total_read < files[i].size.lo) {
+                u32 want = files[i].size.lo - total_read;
+                size_t got;
+                if (want > sizeof(buf)) want = sizeof(buf);
+                got = fread(buf, 1, want, in);
+                if (got != want) { fclose(in); fclose(out); fprintf(stderr, "rkarc: read error '%s'\n", names[i]); goto done; }
+                crc_update(&crc, buf, (u32)got);
+                if (fwrite(buf, 1, got, out) != got) { fclose(in); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done; }
+                total_read += (u32)got;
+            }
+            fclose(in);
+            files[i].crc = crc_final(&crc);
+            fput32le(out, payload_len);
+        } else {
+            u32 fsz = files[i].size.lo;
+            u8 *raw;
+            u8 *payload = 0;
+            in = fopen(names[i], "rb");
+            if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
+            raw = (u8*)xmalloc(fsz ? fsz : 1);
+            if (fsz && fread(raw, 1, fsz, in) != fsz) {
+                fclose(in); free(raw); fclose(out);
+                fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
+                goto done;
+            }
+            fclose(in);
+            crc_update(&crc, raw, fsz);
+            files[i].crc = crc_final(&crc);
+            payload_len = 0;
+            if (method == 5) payload = pwcm_compress(raw, fsz, &payload_len);
+            else if (method >= 6 && method <= 9) payload = fpw_compress(method, raw, fsz, &payload_len);
+            else if (method == 11 || method == 12 || method == 15) payload = fast_compress(method, raw, fsz, &payload_len);
+            else if (method == 14) payload = ppmd_text_compress(raw, fsz, &payload_len);
+            free(raw);
+            if (!payload) {
+                fclose(out);
+                fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n", names[i], method);
+                goto done;
+            }
+            pos = ftell(out);
+            if (pos < 0) { free(payload); fclose(out); goto done; }
+            blockoff[i].lo = (u32)pos - base_offset.lo;
+            blockoff[i].hi = 0;
+            fputc(0xA0, out);
+            fput32le(out, payload_len);
+            if (payload_len && fwrite(payload, 1, payload_len, out) != payload_len) {
+                free(payload); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done;
+            }
+            fput32le(out, payload_len);
+            free(payload);
+        }
+    }
+
+    /* blocks metadata: for each block u32 field0, then for each u64 offset */
+    mb_init(&bblk);
+    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bblk, 0);
+    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bblk, blockoff[i]);
+
+    /* fragments metadata (one fragment per file, one block per fragment) */
+    mb_init(&bfrag);
+    for (i = 0; i < (u32)nfiles; i++) {
+        mb_var32(&bfrag, i == 0 ? 0 : 1); /* file index delta */
+        mb_var32(&bfrag, i);              /* fragment index */
+        mb_var32(&bfrag, 0);              /* last fragment size marker */
+    }
+    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfrag, i == 0 ? 0 : 1); /* block delta */
+    for (i = 0; i < (u32)nfiles; i += 2) mb_putc(&bfrag, 0);            /* flags */
+    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfrag, files[i].size);  /* field24 */
+    for (i = 0; i < (u32)nfiles; i++) {
+        if (!u64_is_zero(files[i].size)) {
+            u32 c = files[i].crc;
+            mb_putc(&bfrag, (int)(c & 0xFF));
+            mb_putc(&bfrag, (int)((c >> 8) & 0xFF));
+            mb_putc(&bfrag, (int)((c >> 16) & 0xFF));
+            mb_putc(&bfrag, (int)((c >> 24) & 0xFF));
+        }
+    }
+
+    /* files metadata: names, attrs, 4 bytes date/time, sizes */
+    mb_init(&bfile);
+    for (i = 0; i < (u32)nfiles; i++) {
+        mb_putmem(&bfile, files[i].name, (u32)strlen(files[i].name) + 1);
+    }
+    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfile, files[i].attr);
+    for (i = 0; i < (u32)nfiles; i++) mb_putmem(&bfile, files[i].t4, 4);
+    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfile, files[i].size);
+
+    /* metadata sections */
+    off_blocks.lo = (u32)ftell(out) - base_offset.lo; off_blocks.hi = 0;
+    if (!write_section(out, 0xC2, &bblk)) { fclose(out); goto done; }
+    off_frags.lo = (u32)ftell(out) - base_offset.lo; off_frags.hi = 0;
+    if (!write_section(out, 0xC4, &bfrag)) { fclose(out); goto done; }
+    off_files.lo = (u32)ftell(out) - base_offset.lo; off_files.hi = 0;
+    if (!write_section(out, 0xC6, &bfile)) { fclose(out); goto done; }
+
+    /* archive CD header */
+    GetSystemTime(&now);
+    nowdate = rk_date_word(&now);
+    nowtime = rk_time_word(&now);
+    fputc(0xCD, out);
+    fput32le(out, 68);
+    fput16le(out, nowdate);
+    fput16le(out, nowtime);
+    fput16le(out, 0x0301);
+    fput16le(out, 0x0300);
+    fput32le(out, (u32)nfiles);
+    fput32le(out, 0);
+    fput64le(out, off_files);
+    fput32le(out, (u32)nfiles);
+    fput32le(out, 0);
+    fput64le(out, off_frags);
+    fput32le(out, (u32)nfiles);
+    fput32le(out, 0);
+    fput64le(out, off_blocks);
+    fput32le(out, 0x100);
+    cd_size_pos.lo = (u32)ftell(out); cd_size_pos.hi = 0;
+    { U64 z; z.lo = 0; z.hi = 0; fput64le(out, z); }
+    fput32le(out, 68);
+
+    /* volume footer */
+    fputc(0xAC, out);
+    fput32le(out, 32);
+    fput64le(out, base_offset);
+    fput32le(out, 0);
+    hash_pos.lo = (u32)ftell(out); hash_pos.hi = 0;
+    for (i = 0; i < 20; i++) fputc(0, out);
+    fput32le(out, 32);
+    fputc(2, out);
+    fputc(0, out);
+    fputc(0, out);
+    fputc('R', out);
+    fputc('K', out);
+    {
+        long total_len = ftell(out);
+        Sha1 sha;
+        u8 rd[32768];
+        size_t n;
+        if (total_len < 0) { fclose(out); goto done; }
+        total_size.lo = (u32)total_len;
+        total_size.hi = 0;
+        fflush(out);
+        if (fseek(out, (long)base_offset.lo, SEEK_SET) != 0) { fclose(out); goto done; }
+        sha1_init(&sha);
+        while ((n = fread(rd, 1, sizeof(rd), out)) > 0) sha1_update(&sha, rd, (u32)n);
+        sha1_final(&sha);
+        if (fseek(out, (long)hash_pos.lo, SEEK_SET) != 0) { fclose(out); goto done; }
+        for (i = 0; i < 5; i++) fput32le(out, sha.st[i]);
+        if (fseek(out, (long)cd_size_pos.lo, SEEK_SET) != 0) { fclose(out); goto done; }
+        fput64le(out, total_size);
+        fseek(out, 0, SEEK_END);
+        if (fclose(out) != 0) goto done;
+    }
+    ok = 1;
+
+done:
+    mb_free(&bblk);
+    mb_free(&bfrag);
+    mb_free(&bfile);
+    if (files) {
+        for (argi = 0; argi < nfiles; argi++) free(files[argi].name);
+        free(files);
+    }
+    free(blockoff);
+    if (ok) printf("Created archive '%s' with %d file(s).\n", arcname, nfiles);
+    return ok ? 0 : 1;
+}
+
+/* ---------------- extract / list ---------------- */
+static u8 *read_whole_file(const char *path, u32 *lenp)
+{
+    FILE *f = fopen(path, "rb");
+    long n;
+    u8 *buf;
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    n = ftell(f);
+    if (n < 0) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    buf = (u8*)xmalloc((size_t)n + 1);
+    if (n && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return 0; }
+    fclose(f);
+    *lenp = (u32)n;
+    return buf;
+}
+
+static int get_section_payload(const u8 *arc, u32 arclen, U64 off, const u8 **pp, u32 *plen, u8 expect)
+{
+    u32 o, len;
+    if (off.hi != 0 || off.lo > arclen || arclen - off.lo < 9) return 0;
+    o = off.lo;
+    if (arc[o] != expect) return 0;
+    len = get32le(arc + o + 1);
+    if (len > arclen - o - 9) return 0;
+    *pp = arc + o + 5;
+    *plen = len;
+    return 1;
+}
+
+static int mkdirs_for(char *fullpath)
+{
+    char *p = fullpath;
+    while (*p) {
+        if (*p == '\\' || *p == '/') {
+            char save = *p;
+            if (p != fullpath && !(p[-1] == ':')) {
+                *p = 0;
+                CreateDirectoryA(fullpath, 0);
+                *p = save;
+            }
+        }
+        p++;
+    }
+    return 1;
+}
+
+static int decompress_block(const u8 *arc, u32 arclen, RkBlock *blks, u32 nb,
+                            u32 bidx, u8 *out, u32 outlen)
+{
+    U64 off;
+    const u8 *p;
+    u32 len;
+    if (bidx >= nb) return 0;
+    off = blks[bidx].offset;
+    if (off.hi != 0 || off.lo > arclen || arclen - off.lo < 9) return 0;
+    if (arc[off.lo] != 0xA0) return 0;
+    len = get32le(arc + off.lo + 1);
+    if (len > arclen - off.lo - 9) return 0;
+    p = arc + off.lo + 5;
+    if (get32le(arc + off.lo + 5 + len) != len) return 0;
+    if (len < 2) return 0;
+    if (get32le(p + 0) == 0 || (p[0] == 0 && p[1] == 0)) {
+        u32 rawlen = len - 2;
+        if (rawlen < outlen) return 0;
+        memcpy(out, p + 2, outlen);
+        return 1;
+    }
+    if (p[0] >= 2 && p[0] <= 4 && p[1] == 0)
+        return ppmd_text_decompress(p, len, out, outlen);
+    if (p[0] == 1 && p[1] == 0) {
+        int method = p[2];
+        u32 mem = get32le(p + 3);
+        if (method == 11) {
+            u32 a5 = p[7];
+            const u8 *cdata = p + 8;
+            u32 clen = len - 8;
+            void *dec;
+            int got;
+            dec = rc_dec_open(cdata, clen, mem, 0, a5, 1);
+            got = rc_dec_read(dec, out, outlen);
+            rc_dec_close(dec);
+            return got == (int)outlen;
+        }
+        if (method == 12) {
+            u32 a5 = p[7];
+            const u8 *cdata = p + 8;
+            u32 clen = len - 8;
+            void *dec;
+            int got;
+            dec = rc_dec_open(cdata, clen, mem, 0, a5, 0);
+            got = rc_dec_read(dec, out, outlen);
+            rc_dec_close(dec);
+            return got == (int)outlen;
+        }
+        if (method == 15) {
+            const u8 *cdata = p + 7;
+            u32 clen = len - 7;
+            void *dec;
+            int got;
+            dec = rc_dec_open(cdata, clen, mem, 1, 8, 1);
+            got = rc_dec_read(dec, out, outlen);
+            rc_dec_close(dec);
+            return got == (int)outlen;
+        }
+        if (method == 5)
+            return pwcm_decompress(p, len, out, outlen);
+        if (method >= 6 && method <= 9)
+            return fpw_decompress(p, len, out, outlen);
+        fprintf(stderr, "rkarc: unsupported compression method %d\n", method);
+        return 0;
+    }
+    fprintf(stderr, "rkarc: unsupported block type %u\n", (unsigned)p[0]);
+    return 0;
+}
+
+static int cmd_extract_or_list(const char *arcname, const char *dest, int listonly)
+{
+    u8 *arc = 0;
+    u32 arclen = 0;
+    u32 vol, cd, hdr;
+    RkFile *files = 0;
+    RkFrag *frags = 0;
+    RkBlock *blks = 0;
+    u32 nfiles, nfrags, nblocks, i;
+    U64 off_files, off_frags, off_blocks, total_size, base_off;
+    const u8 *sp;
+    u32 slen;
+    Sec sec;
+    int ok = 0;
+
+    arc = read_whole_file(arcname, &arclen);
+    if (!arc) { fprintf(stderr, "rkarc: cannot read '%s'\n", arcname); return 1; }
+    if (arclen < 60 || arc[arclen - 46] != 0xAC) {
+        fprintf(stderr, "rkarc: not a WinRK archive (or unsupported container)\n");
+        goto done;
+    }
+    vol = arclen - 46;
+    if (vol < 5) goto bad;
+    base_off = get64le(arc + vol + 5);
+    if (base_off.hi != 0 || base_off.lo > arclen) goto bad;
+    if (base_off.lo != 0) {
+        if (base_off.lo > arclen - 13 || arc[base_off.lo] != 0xAA) goto bad;
+    }
+    {
+        u32 hl;
+        if (arc[vol - 4] != 68 || arc[vol - 5] != 68) {
+            /* appended header length is 4 bytes immediately before footer */
+            if (get32le(arc + vol - 4) != 68) goto bad;
+        }
+        hl = get32le(arc + vol - 4);
+        if (hl + 73 > arclen) goto bad;
+        cd = vol - 4 - hl - 5;
+    }
+    if (arc[cd] != 0xCD) goto bad;
+    if (get32le(arc + cd + 1) != 68) goto bad;
+    hdr = cd + 5;
+    /* timestamp/version bytes hdr..hdr+7 */
+    nfiles = get32le(arc + hdr + 8);
+    off_files = u64_add(get64le(arc + hdr + 16), base_off);
+    nfrags = get32le(arc + hdr + 24);
+    off_frags = u64_add(get64le(arc + hdr + 32), base_off);
+    nblocks = get32le(arc + hdr + 40);
+    off_blocks = u64_add(get64le(arc + hdr + 48), base_off);
+    total_size = get64le(arc + hdr + 60);
+    (void)total_size;
+
+    files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
+    memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
+    frags = (RkFrag*)xmalloc(sizeof(RkFrag) * (nfrags ? nfrags : 1));
+    memset(frags, 0, sizeof(RkFrag) * (nfrags ? nfrags : 1));
+    blks = (RkBlock*)xmalloc(sizeof(RkBlock) * (nblocks ? nblocks : 1));
+    memset(blks, 0, sizeof(RkBlock) * (nblocks ? nblocks : 1));
+
+    /* files section */
+    if (!get_section_payload(arc, arclen, off_files, &sp, &slen, 0xC6)) goto bad;
+    sec.dec = rc_dec_open(sp, slen, 0x400000, 0, 8, 1);
+    sec.err = 0;
+    for (i = 0; i < nfiles; i++) {
+        MBuf nm;
+        int c;
+        mb_init(&nm);
+        for (;;) {
+            c = sec_getc(&sec);
+            if (c == 0) break;
+            mb_putc(&nm, c);
+            if (nm.len > 65535u) { mb_free(&nm); rc_dec_close(sec.dec); goto bad; }
+        }
+        mb_putc(&nm, 0);
+        files[i].name = (char*)nm.p;
+    }
+    for (i = 0; i < nfiles; i++) files[i].attr = sec_var32(&sec);
+    for (i = 0; i < nfiles; i++) sec_bytes(&sec, files[i].t4, 4);
+    for (i = 0; i < nfiles; i++) files[i].size = sec_var64(&sec);
+    rc_dec_close(sec.dec);
+    if (sec.err) goto bad;
+
+    /* fragments section */
+    if (!get_section_payload(arc, arclen, off_frags, &sp, &slen, 0xC4)) goto bad;
+    sec.dec = rc_dec_open(sp, slen, 0x400000, 0, 8, 1);
+    sec.err = 0;
+    {
+        u32 assigned = 0;
+        u32 last_file = 0;
+        while (assigned < nfrags) {
+            u32 d = sec_var32(&sec);
+            u32 fi = last_file + d;
+            U64 done;
+            done.lo = done.hi = 0;
+            last_file = fi;
+            if (fi >= nfiles) { rc_dec_close(sec.dec); goto bad; }
+            for (;;) {
+                u32 idx = sec_var32(&sec);
+                U64 sz = sec_var64(&sec);
+                if (idx >= nfrags) { rc_dec_close(sec.dec); goto bad; }
+                frags[idx].file = fi;
+                frags[idx].start = done;
+                if (u64_is_zero(sz)) {
+                    frags[idx].size = u64_sub(files[fi].size, done);
+                    done = files[fi].size;
+                    assigned++;
+                    break;
+                } else {
+                    frags[idx].size = sz;
+                    done = u64_add(done, sz);
+                    assigned++;
+                    if (assigned > nfrags) { rc_dec_close(sec.dec); goto bad; }
+                }
+                if (sec.err) { rc_dec_close(sec.dec); goto bad; }
+            }
+        }
+    }
+    {
+        u32 bsum = 0;
+        for (i = 0; i < nfrags; i++) {
+            bsum += sec_var32(&sec);
+            frags[i].block = bsum;
+        }
+    }
+    for (i = 0; i < nfrags; i += 2) {
+        int b = sec_getc(&sec);
+        frags[i].flags = (u8)((b & 7) << 5);
+        if (i + 1 < nfrags) frags[i + 1].flags = (u8)((b & 0x38) << 2);
+    }
+    for (i = 0; i < nfrags; i++) frags[i].field24 = sec_var64(&sec);
+    for (i = 0; i < nfrags; i++) {
+        if (!u64_is_zero(frags[i].size)) {
+            u8 cb[4];
+            sec_bytes(&sec, cb, 4);
+            frags[i].crc = get32le(cb);
+        } else frags[i].crc = 0;
+    }
+    rc_dec_close(sec.dec);
+    if (sec.err) goto bad;
+
+    /* blocks section */
+    if (!get_section_payload(arc, arclen, off_blocks, &sp, &slen, 0xC2)) goto bad;
+    sec.dec = rc_dec_open(sp, slen, 0x400000, 0, 8, 1);
+    sec.err = 0;
+    for (i = 0; i < nblocks; i++) blks[i].field0 = sec_var32(&sec);
+    for (i = 0; i < nblocks; i++) blks[i].offset = u64_add(sec_var64(&sec), base_off);
+    rc_dec_close(sec.dec);
+    if (sec.err) goto bad;
+
+    if (listonly) {
+        for (i = 0; i < nfiles; i++) {
+            printf("%10u  %s\n", files[i].size.lo, files[i].name ? files[i].name : "");
+        }
+        ok = 1;
+        goto done;
+    }
+
+    /* extract files */
+    if (dest && *dest) CreateDirectoryA(dest, 0);
+    for (i = 0; i < nfiles; i++) {
+        char full[4096];
+        char *nm = files[i].name ? files[i].name : (char*)"file";
+        FILE *of;
+        u32 j;
+        if (dest && *dest) {
+            if (strlen(dest) + strlen(nm) + 2 >= sizeof(full)) { fprintf(stderr,"path too long\n"); goto bad; }
+            strcpy(full, dest);
+            if (full[0] && full[strlen(full)-1] != '\\' && full[strlen(full)-1] != '/')
+                strcat(full, "\\");
+            strcat(full, nm);
+        } else {
+            if (strlen(nm) >= sizeof(full)) { fprintf(stderr,"path too long\n"); goto bad; }
+            strcpy(full, nm);
+        }
+        mkdirs_for(full);
+        of = fopen(full, "wb");
+        if (!of) { fprintf(stderr, "rkarc: cannot create '%s'\n", full); goto bad; }
+        fclose(of);
+        for (j = 0; j < nfrags; j++) {
+            u32 total_blk = 0;
+            u32 k;
+            u8 *blockdata;
+            u32 slice_off = 0;
+            if (frags[j].file != i) continue;
+            if (!u64_is_zero(frags[j].size) && (frags[j].size.hi != 0 || frags[j].size.lo > 0x7FFFFFFFu)) {
+                fprintf(stderr,"rkarc: fragment too large\n"); goto bad;
+            }
+            for (k = 0; k < nfrags; k++) {
+                if (frags[k].block == frags[j].block && k < j) slice_off += frags[k].size.lo;
+                if (frags[k].block == frags[j].block) total_blk += frags[k].size.lo;
+            }
+            blockdata = (u8*)xmalloc(total_blk ? total_blk : 1);
+            if (!decompress_block(arc, arclen, blks, nblocks, frags[j].block,
+                                  blockdata, total_blk)) {
+                free(blockdata);
+                fprintf(stderr, "rkarc: failed to decompress block %u for '%s'\n",
+                        frags[j].block, nm);
+                goto bad;
+            }
+            {
+                RkCrc crc;
+                crc_init(&crc);
+                crc_update(&crc, blockdata + slice_off, frags[j].size.lo);
+                if (!u64_is_zero(frags[j].size) && crc_final(&crc) != frags[j].crc) {
+                    fprintf(stderr, "rkarc: warning: CRC mismatch for '%s'\n", nm);
+                }
+            }
+            of = fopen(full, "r+b");
+            if (!of) { free(blockdata); goto bad; }
+            if (fseek(of, (long)frags[j].start.lo, SEEK_SET) != 0) { fclose(of); free(blockdata); goto bad; }
+            if (frags[j].size.lo && fwrite(blockdata + slice_off, 1, frags[j].size.lo, of) != frags[j].size.lo) {
+                fclose(of); free(blockdata); goto bad;
+            }
+            fclose(of);
+            free(blockdata);
+        }
+        printf("Extracted '%s'\n", full);
+    }
+    ok = 1;
+    goto done;
+bad:
+    fprintf(stderr, "rkarc: invalid or corrupted WinRK archive\n");
+done:
+    if (files) {
+        for (i = 0; i < nfiles; i++) free(files[i].name);
+        free(files);
+    }
+    free(frags);
+    free(blks);
+    free(arc);
+    return ok ? 0 : 1;
+}
+
+static void usage(void)
+{
+    fprintf(stderr,
+        "WinRK archive tool (rkarc)\n"
+        "Usage:\n"
+        "  rkarc create [-m <method>] <archive.rk> <file>...\n"
+        "                                        create a WinRK v2 archive\n"
+        "  rkarc create-sfx [-m <method>] <out.exe> <stub.exe> <file>...\n"
+        "                                        create a self-extracting archive\n"
+        "  rkarc extract <archive.rk> [dir]      extract archive files\n"
+        "  rkarc list <archive.rk>               list archive contents\n"
+        "Aliases: c/a = create, x = extract, l = list\n");
+    fprintf(stderr,
+        "Methods: store (0, default), pwcm (5), fpw1..fpw4 (6..9),\n"
+        "         fast/rolz2 (11), lz77 (12), ppmd/ppmdj (14), rolz3/fast15 (15)\n");
+}
+
+int main(int argc, char **argv)
+{
+    const char *cmd;
+    if (argc < 2) { usage(); return 1; }
+    cmd = argv[1];
+    if (!strcmp(cmd, "create") || !strcmp(cmd, "c") || !strcmp(cmd, "a") || !strcmp(cmd, "add")) {
+        int argi = 2;
+        int method = 0;
+        while (argi < argc) {
+            const char *a = argv[argi];
+            if (!strcmp(a, "-m") || !strcmp(a, "--method")) {
+                if (argi + 1 >= argc) { usage(); return 1; }
+                method = parse_method(argv[argi + 1]);
+                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", argv[argi + 1]); return 1; }
+                argi += 2;
+            } else if (a[0] == '-' && a[1] == 'm' && a[2]) {
+                method = parse_method(a + 2);
+                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", a + 2); return 1; }
+                argi++;
+            } else if (a[0] == '-') {
+                fprintf(stderr, "rkarc: unknown option '%s'\n", a); return 1;
+            } else break;
+        }
+        if (argc - argi < 2) {
+            if (argc - argi == 1) fprintf(stderr, "rkarc: no input files\n");
+            else usage();
+            return 1;
+        }
+        return cmd_create(argv[argi], 0, method, argc - argi - 1, argv + argi + 1);
+    }
+    if (!strcmp(cmd, "create-sfx") || !strcmp(cmd, "sfx")) {
+        int argi = 2;
+        int method = 0;
+        while (argi < argc) {
+            const char *a = argv[argi];
+            if (!strcmp(a, "-m") || !strcmp(a, "--method")) {
+                if (argi + 1 >= argc) { usage(); return 1; }
+                method = parse_method(argv[argi + 1]);
+                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", argv[argi + 1]); return 1; }
+                argi += 2;
+            } else if (a[0] == '-' && a[1] == 'm' && a[2]) {
+                method = parse_method(a + 2);
+                if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", a + 2); return 1; }
+                argi++;
+            } else if (a[0] == '-') {
+                fprintf(stderr, "rkarc: unknown option '%s'\n", a); return 1;
+            } else break;
+        }
+        if (argc - argi < 3) { usage(); return 1; }
+        return cmd_create(argv[argi], argv[argi + 1], method, argc - argi - 2, argv + argi + 2);
+    }
+    if (!strcmp(cmd, "extract") || !strcmp(cmd, "x") || !strcmp(cmd, "unpack")) {
+        const char *dest = ".";
+        if (argc < 3) { usage(); return 1; }
+        if (argc >= 4) dest = argv[3];
+        return cmd_extract_or_list(argv[2], dest, 0);
+    }
+    if (!strcmp(cmd, "list") || !strcmp(cmd, "l") || !strcmp(cmd, "t") || !strcmp(cmd, "test")) {
+        if (argc < 3) { usage(); return 1; }
+        return cmd_extract_or_list(argv[2], 0, 1);
+    }
+    usage();
+    return 1;
+}
