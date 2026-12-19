@@ -605,6 +605,7 @@ def test_legacy_text_wrapper():
             ("2", "bitstream-lsb", [], None),
             ("3", "bitstream-msb", ["80-ff"], None),
             ("2", "ppmz", ["80-ff"], None),
+            ("3", "ppmz", ["80-ff"], None),
             ("4", "rolz", ["70-7f", "80-ff"], [0x80]),
         ]
         inner = {"rolz": 0, "ppmd": 1, "ppmz": 1,
@@ -651,6 +652,19 @@ def test_legacy_text_wrapper():
                 and got_descs == want_descs and got_meta == meta,
                 f"legacy text wrapper outer {outer} {method}",
             )
+            if method == "ppmz":
+                # Known-answer checks for the PPMZ text-mode model updates
+                # (PPMD-style aux context chain and speed-up bookkeeping).
+                ppmz_stream_hashes = {
+                    "2": "10946b2081a5ea3747fbbfabfb5391f8cd963d145239cb3ac0e0c9f01d2f08fe",
+                    "3": "978a5bb297fa9c47f7f97c812d99d2056aba43f30edaae28ce81157776b7538b",
+                    "4": "dec1d4ac3d84480a69ff33b593730fd8221c266d869f56a40996d60bd5b523b8",
+                }
+                main = payload[meta_at + len(meta):]
+                check(
+                    hashlib.sha256(main).hexdigest() == ppmz_stream_hashes[outer],
+                    f"legacy text wrapper outer {outer} ppmz known stream",
+                )
 
         # Option validation.
         bad = run(["create", "--legacy", "-m", "rolz",
