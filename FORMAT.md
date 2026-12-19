@@ -101,9 +101,10 @@ For example `13 2C` (LE `0x2C13`) means 20 MB memory and model order 12.
 For each fragment when bit 0 is set there is a descriptor byte (high bit
 indicates compressed), followed by counts/stream lengths and optional
 side-channel bytes, then two auxiliary-stream byte counts. The main PPMdJ
-stream follows the optional side streams. `rkarc` supports the normal
-single-fragment layout without external `.rkdict` dictionaries or custom
-charsets.
+stream follows the optional side streams. `rkarc` reads the full wrapper
+layout (multi-fragment, side-channel streams, custom charsets and embedded
+`.rkdict` dictionaries); wrapper creation emits a single-fragment outer-type-2
+English raw-text stream.
 
 ### Metadata section frames
 
@@ -512,7 +513,7 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   (`-m bitstream-msb`/`4`, method 4).
   These use generic outer type `1` blocks with the legacy method headers:
   ROLZ writes `u8 0`, `u32 model_size = 0x200000`, then the stream from
-  the literal-only legacy ROLZ encoder; PPMD/PPMZ writes `u8 1`,
+  `src/rolzlegenc.c` (literal and hash-match tokens); PPMD/PPMZ writes `u8 1`,
   `u32 model_size = 0x02000000`, `u32 hf = (16 << 16) | variant`
   (`variant = 6` PPMD or `7` PPMZ), then the adaptive PPMD/PPMZ stream
   from `src/ppmdlegdec.c` (`src/ppmdlegenc.h`); generic streams use
@@ -523,10 +524,10 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   legacy unsalted KDF/ECB zero padding.
 - Metadata sections use markers `0xA2`/`0xA4`/`0xA6` (encrypted
   `0xB2`/`0xB4`/`0xB6`) carrying the compact big-endian records above,
-  compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` emits the
-  literal-token subset of the original ROLZ codec (same arithmetic coder,
-  adaptive models and literal tree) at `model_size = 0x200000`; this is
-  sufficient for metadata and decodes in both `rkarc` and WinRK 1.14.
+  compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` implements the
+  original ROLZ token codec (same arithmetic coder, adaptive models, literal
+  tree, rolling hash table, and hash-match tokens) at
+  `model_size = 0x200000`; it decodes in both `rkarc` and WinRK 1.14.
 - The CD header uses revision bytes `0x0101`/`0x0100`; codec flags are
   `0x4` for ROLZ data, `0x8` for PPMD/PPMZ data, `0x40` for BitStream data,
   `0` for stored data when not encrypted, and bit 0 is added for encryption.
@@ -546,8 +547,8 @@ Legacy payload compression methods `0` (ROLZ), `1` (PPMD/PPMZ), `3`/`4`
 (BitStream) can all be read and written.  The legacy PPMD/PPMZ encoder
 shares the original model implementation and arithmetic coder in
 `src/ppmdlegdec.c`; its streams and flags match original WinRK 1.14 output.
-The legacy ROLZ data encoder currently emits literal tokens only (valid and
-interoperable, but without match-token optimization).
+The legacy ROLZ data encoder emits literal and hash-match tokens (rep and
+short-match shortcut tokens are not yet generated).
 
 ## 6. `rkarc` implementation notes
 
@@ -569,8 +570,8 @@ interoperable, but without match-token optimization).
   the generic text-wrapper stream driver shared by legacy codecs.
 - `src/rolzlegdec.c`: legacy WinRK 1.14 ROLZ decoder (method 0 and legacy
   metadata sections).
-- `src/rolzlegenc.c`: literal-only legacy ROLZ encoder used for WinRK 1.14
-  metadata sections written by `--legacy`.
+- `src/rolzlegenc.c`: legacy ROLZ encoder with rolling hash matches and
+  literal tokens, used for WinRK 1.14 metadata and data streams.
 - `src/bslegdec.c`: legacy WinRK 1.14 BitStream LSB/MSB decoders (methods 3/4).
 - `src/bslegenc.c` / `src/bsleg_tables.h`: matching BitStream LSB/MSB
   encoder for legacy creation.

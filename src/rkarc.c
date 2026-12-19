@@ -641,7 +641,7 @@ static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
     }
     if (method == RK_METHOD_LEGACY_ROLZ) {
         unsigned int sl = 0;
-        stream = rolzleg_compress_literals(raw, fsz, 0x200000u, &sl);
+        stream = rolzleg_compress(raw, fsz, 0x200000u, &sl);
         if (!stream) return 0;
         clen = (u32)sl;
         p = (u8*)xmalloc((size_t)clen + 7u);
@@ -716,7 +716,7 @@ static int write_section_legacy(FILE *out, u8 plain_marker, const MBuf *raw,
     unsigned int clen = 0;
     u8 *comp;
     u8 marker = plain_marker;
-    comp = rolzleg_compress_literals(raw->p, raw->len, 0x200000u, &clen);
+    comp = rolzleg_compress(raw->p, raw->len, 0x200000u, &clen);
     if (!comp) return 0;
     if (cipher) {
         u32 elen = 0;
@@ -1210,7 +1210,7 @@ static u8 *make_section_payload_legacy(const MBuf *raw, int do_enc,
 {
     u32 clen = 0;
     unsigned int cl = 0;
-    u8 *comp = rolzleg_compress_literals(raw->p, raw->len, 0x200000u, &cl);
+    u8 *comp = rolzleg_compress(raw->p, raw->len, 0x200000u, &cl);
     clen = (u32)cl;
     if (!comp) return 0;
     if (do_enc) {
@@ -3791,17 +3791,18 @@ static void usage(void)
         "                                        extract archive files\n"
         "  rkarc list [-p <password>] <archive.rk>\n"
         "                                        list archive contents\n"
-        "Aliases: c/a = create, x = extract, l = list\n");
+        "Aliases: c/a/add = create, x/unpack = extract, l/t/test = list\n");
     fprintf(stderr,
         "Methods: store (0, default), pwcm (5), fpw1..fpw4 (6..9),\n"
         "         fast/rolz2 (11), lz77 (12), ppmd/ppmdj (14), rolz3/fast15 (15)\n"
-        "Legacy methods (--legacy): store/0, rolz, bitstream-lsb/3, bitstream-msb/4\n"
+        "Legacy methods (--legacy): store/0, rolz, ppmd/legacy-ppmd/1,\n"
+        "         ppmz/legacy-ppmz, bitstream-lsb/3, bitstream-msb/4\n"
         "Ciphers: square (1), rijndael-128/aes (2), rijndael-192 (3),\n"
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
     fprintf(stderr,
         "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
         "         -m/--method <method>, -v/--volume-size <bytes>[k|m],\n"
-        "         --legacy (WinRK 1.14 container, stored blocks);\n"
+        "         --legacy (WinRK 1.14 container, compatible codecs);\n"
         "         attached forms (-pPW, --password=PW) work too\n"
         "Password sources: -p/--password <pw>, --password-utf8 <pw>,\n"
         "         --password-env <var>, --password-env-utf8 <var>,\n"

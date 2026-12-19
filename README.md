@@ -66,8 +66,9 @@ final `.rk`, on the SFX `.exe`, or on another SFX volume-0 filename whose
 `--legacy` (or `--format legacy` / `--format winrk114`; `--format modern`
 selects the default) makes `create`/`create-sfx` write a WinRK 1.14 archive
 instead of the modern v2 container.  Legacy creation supports stored data
-(`-m store`/`0`), ROLZ (`-m rolz`), BitStream LSB (`-m bitstream-lsb`/`3`)
-and BitStream MSB (`-m bitstream-msb`/`4`), compresses the legacy metadata
+(`-m store`/`0`), ROLZ (`-m rolz`), PPMD/PPMZ (`-m ppmd`/`legacy-ppmd`/`1`
+or `-m ppmz`/`legacy-ppmz`), BitStream LSB (`-m bitstream-lsb`/`3`) and
+BitStream MSB (`-m bitstream-msb`/`4`), compresses the legacy metadata
 sections with ROLZ, and supports the legacy unsalted encryption scheme, SFX
 wrappers, and multi-volume splitting.  `--format v2` is an alias for
 `modern`.
@@ -155,9 +156,10 @@ rkarc extract setup.exe out
     reconstructed from `rk_english.sfx`) - real match-finding encoder,
   - legacy WinRK 1.14 ROLZ (`src/rolzlegdec.c`), BitStream LSB/MSB
     (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) codecs for
-    reading old archives, plus `src/rolzlegenc.c` for legacy metadata/data,
-    `src/bslegenc.c` for legacy BitStream LSB/MSB, and the PPMD/PPMZ encoder
-    in `src/ppmdlegdec.c` (`src/ppmdlegenc.h`) for legacy creation.
+    reading old archives, plus `src/rolzlegenc.c` for legacy metadata/data
+    hash-match ROLZ streams, `src/bslegenc.c` for legacy BitStream LSB/MSB,
+    and the PPMD/PPMZ encoder in `src/ppmdlegdec.c` (`src/ppmdlegenc.h`) for
+    legacy creation.
 * Creation method selector:
   `rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]`
   Methods: `store`/`0`, `pwcm`/`5`, `fpw1`..`fpw4`/`6`..`9`, `fast`/`rolz2`/`11`,
@@ -174,6 +176,6 @@ rkarc extract setup.exe out
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
   Legacy WinRK 1.14 creation supports stored, ROLZ, PPMD/PPMZ and BitStream
-  LSB/MSB payloads.  The legacy ROLZ data encoder emits literal tokens only
-  (valid but not match-optimized).
+  LSB/MSB payloads.  The legacy ROLZ data encoder emits literal and
+  hash-match tokens; rep/short-match shortcut tokens are not yet generated.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

@@ -405,6 +405,20 @@ def test_legacy_create():
                 f"legacy compressed method {method}",
             )
 
+        # Repetitive data should use ROLZ match tokens, not only literals.
+        pat = t / "rolz_pattern.bin"
+        pat.write_bytes(b"abcd" * 4096)
+        parc = t / "legacy_rolz_pattern.rk"
+        res = run(["create", "--legacy", "-m", "rolz", parc, pat])
+        pout = t / "out_rolz_pattern"
+        ext = run(["extract", parc, pout])
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and same_file(find_one(pout, "rolz_pattern.bin"), pat)
+            and parc.stat().st_size < 512,
+            "legacy ROLZ match tokens",
+        )
+
         # Known-answer check against the original WinRK 1.14 generic PPMD
         # stream (the 5-byte prefix of rand.bin).  This also guards the
         # distinct model flags used for generic streams vs text wrappers.

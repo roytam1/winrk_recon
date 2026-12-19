@@ -1,10 +1,11 @@
 /*
- * rolzlegenc.c - literal-only legacy WinRK 1.14 ROLZ stream encoder
+ * rolzlegenc.c - legacy WinRK 1.14 ROLZ stream encoder
  *
- * This is the inverse of the literal token path in rolzlegdec.c: the same
- * arithmetic coder, adaptive binary models and binary literal tree are used.
- * It intentionally emits only literal tokens, which is sufficient for
- * compressing the small legacy metadata sections when creating archives.
+ * Inverse of the legacy ROLZ token decoder in rolzlegdec.c.  The encoder
+ * uses the same arithmetic coder, adaptive binary models, literal tree,
+ * match/rep models and rolling hash table so its stream can be decoded by
+ * original WinRK 1.14.  Matches are found with the same rolling hash table
+ * layout and emitted as normal hash-match tokens.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,8 @@ typedef unsigned int u32;
 #define BIT_PROB_INIT   2048u
 #define BIT_PROB_SHIFT  5
 #define LIT_CONTEXTS    2048u
+#define LEN_TABLE_SIZE  256u
+#define HASH_CONTEXTS   256u
 
 typedef struct {
     u32 low, range;
@@ -73,6 +76,34 @@ static void re_bit_raw(RangeEnc *e, u32 prob, int bits, int bit)
     re_normalize(e);
 }
 
+static void re_bit_split(RangeEnc *e, u32 f0, u32 f1, int bit)
+{
+    u32 total = f0 + f1;
+    u32 unit;
+    if (e->err) return;
+    if (total == 0u) { e->err = 1; return; }
+    unit = e->range / total;
+    if (unit == 0u) { e->err = 1; return; }
+    if (bit) {
+        e->low += f0 * unit;
+        e->range = f1 * unit;
+    } else {
+        e->range = f0 * unit;
+    }
+    re_normalize(e);
+}
+
+static void re_value_update(RangeEnc *e, u32 total, u32 cum, u32 size)
+{
+    if (e->err) return;
+    if (total == 0u) { e->err = 1; return; }
+    e->range /= total;
+    if (e->range == 0u) { e->err = 1; return; }
+    e->low += cum * e->range;
+    e->range *= size;
+    re_normalize(e);
+}
+
 typedef struct {
     u16 prob;
     u8 bits;
@@ -94,6 +125,111 @@ static void bit_encode(BitModel *m, RangeEnc *e, int bit)
     } else {
         m->prob = (u16)(m->prob + ((BIT_PROB_TOTAL - m->prob) >> m->shift));
     }
+}
+
+typedef struct {
+    u32 nsymbols;
+    u16 *freq;
+    u32 total;
+    u16 esc;
+    u16 threshold;
+    u16 max_threshold;
+    u16 step;
+    u32 cache_sym;
+    u32 cache_cum;
+    u32 cache_flag;
+} SymModel;
+
+static int sym_init(SymModel *m, u32 nsymbols)
+{
+    memset(m, 0, sizeof(*m));
+    if (nsymbols == 0u) return 0;
+    m->nsymbols = nsymbols;
+    m->freq = (u16 *)calloc((size_t)nsymbols, sizeof(u16));
+    if (!m->freq) return 0;
+    m->threshold = 2000u;
+    m->max_threshold = 8000u;
+    m->step = 200u;
+    return 1;
+}
+
+static void sym_free(SymModel *m)
+{
+    if (m->freq) {
+        free(m->freq);
+        m->freq = 0;
+    }
+}
+
+static void sym_rescale(SymModel *m)
+{
+    u32 i;
+    u32 sum = 0u;
+    for (i = 0u; i < m->nsymbols; ++i) {
+        u32 f = ((u32)m->freq[i] + 1u) >> 1;
+        m->freq[i] = (u16)f;
+        sum += f;
+    }
+    m->total = sum;
+    if (m->threshold < m->max_threshold)
+        m->threshold = (u16)(m->threshold + m->step);
+    m->esc = (u16)(((u32)m->esc + 1u) >> 1);
+    m->cache_sym = 0u;
+    m->cache_cum = 0u;
+}
+
+static void sym_encode(SymModel *m, RangeEnc *e, u32 sym)
+{
+    u32 nsym = m->nsymbols;
+    u32 esc = (u32)m->esc;
+    int escaped = 0;
+
+    if (e->err) return;
+    if (sym >= nsym) { e->err = 1; return; }
+
+    if (esc != 0u) {
+        if (esc != nsym) {
+            if (m->freq[sym] != 0u && m->total != 0u) {
+                re_bit_split(e, m->total, esc, 0);
+            } else {
+                re_bit_split(e, m->total, esc, 1);
+                m->esc = (u16)(esc + 1u);
+                m->cache_sym = 0u;
+                m->cache_cum = 0u;
+                escaped = 1;
+            }
+        }
+    } else {
+        m->esc = 1u;
+        m->cache_sym = 0u;
+        m->cache_cum = 0u;
+        escaped = 1;
+    }
+
+    if (escaped) {
+        /* Uniform fallback over all symbols (mirrors sym_decode). */
+        re_value_update(e, nsym, sym, 1u);
+    } else {
+        u32 cum = 0u;
+        u32 i;
+        u32 f = 0u;
+        for (i = 0u; i < nsym; ++i) {
+            f = (u32)m->freq[i];
+            if (i == sym) break;
+            cum += f;
+        }
+        if (i != sym || f == 0u) { e->err = 1; return; }
+        re_value_update(e, m->total, cum, f);
+        m->cache_sym = sym;
+        m->cache_cum = cum;
+    }
+
+    if (sym < nsym / 2u)
+        ++m->cache_flag;
+    m->freq[sym] = (u16)((u32)m->freq[sym] + 1u);
+    ++m->total;
+    if ((u32)m->threshold <= m->total)
+        sym_rescale(m);
 }
 
 typedef struct {
@@ -203,18 +339,192 @@ static void tree_encode(TreeModel *t, RangeEnc *e, u32 ctx, u32 sym)
 }
 
 static const u8 STATE_LITERAL[9] = { 0, 3, 6, 0, 3, 6, 0, 3, 6 };
+static const u8 STATE_MATCH[9]   = { 1, 4, 7, 1, 4, 7, 1, 4, 7 };
 
-unsigned char *rolzleg_compress_literals(const unsigned char *in,
-                                         unsigned int inlen,
-                                         unsigned int model_size,
-                                         unsigned int *outlen)
+/* Build the slot -> extra bits/base tables exactly as the decoder. */
+static void build_len_tables(u32 table_size, u32 *bits, u32 *base, u32 *n292)
 {
+    u32 v31 = 1u, v43 = 1u, v32 = 1u, v33 = 1u, v34 = 3u;
+    u32 idx = 1u;
+    int i;
+    memset(bits, 0, LEN_TABLE_SIZE * sizeof(u32));
+    memset(base, 0, LEN_TABLE_SIZE * sizeof(u32));
+    while (v33 < table_size && idx < LEN_TABLE_SIZE) {
+        base[idx] = v33;
+        bits[idx] = v32;
+        v33 += 1u << v32;
+        if (!(v31 & 0xFu) && v32 < 10u) ++v32;
+        if (v33 >= table_size) { ++v31; break; }
+        ++idx;
+        if (idx >= LEN_TABLE_SIZE) break;
+        base[idx] = v33;
+        bits[idx] = v32;
+        v33 += 1u << v32;
+        if (!((v34 - 1u) & 0xFu) && v32 < 10u) ++v32;
+        if (v33 >= table_size) { v31 = v43 + 2u; break; }
+        ++idx;
+        if (idx >= LEN_TABLE_SIZE) break;
+        base[idx] = v33;
+        bits[idx] = v32;
+        v33 += 1u << v32;
+        if (!(v34 & 0xFu) && v32 < 10u) ++v32;
+        if (v33 >= table_size) { v31 = v43 + 3u; break; }
+        ++idx;
+        if (idx >= LEN_TABLE_SIZE) break;
+        base[idx] = v33;
+        bits[idx] = v32;
+        v33 += 1u << v32;
+        if (!((v34 + 1u) & 0xFu) && v32 < 10u) ++v32;
+        if (v33 >= table_size) { v31 = v43 + 1u; break; }
+        ++idx;
+        if (idx >= LEN_TABLE_SIZE) break;
+        base[idx] = v33;
+        bits[idx] = v32;
+        v33 += 1u << v32;
+        if (!((v34 + 2u) & 0xFu) && v32 < 10u) ++v32;
+        v31 = v43 + 5u;
+        v34 += 5u;
+        ++idx;
+        v43 += 5u;
+        if (v34 >= 258u) break;
+    }
+    i = (int)v31 - 1;
+    while (i >= 0 && bits[i] > 0u &&
+           base[i] + (1u << (bits[i] - 1u)) >= table_size) {
+        --bits[i];
+    }
+    if (i < 0) i = 0;
+    {
+        u32 nsyms = (u32)i + 2u;
+        if (nsyms > LEN_TABLE_SIZE) nsyms = LEN_TABLE_SIZE;
+        *n292 = nsyms;
+    }
+}
+
+typedef struct {
     RangeEnc e;
+    u32 table_size;
+    u32 buf_size;
+    u32 shift_amount;
+    u32 write_pos;
+    u32 base;
+    u8 *buf;
     BitModel is_match[36];
+    BitModel match_flag[9];
+    BitModel rep_flag[9];
+    BitModel single[3];
+    u32 len_bits[LEN_TABLE_SIZE];
+    u32 len_base[LEN_TABLE_SIZE];
+    SymModel m284;
+    SymModel m288;
+    SymModel m292;
+    SymModel m296;
     TreeModel lit_tree;
-    u32 table_size, shift_amount, buf_size, write_pos;
-    u8 *buf = 0;
-    u32 i, state = 0;
+    u32 *hash;
+    u32 hash_count[HASH_CONTEXTS];
+    u32 state;
+    u32 repdist[3];
+    u32 replen[3];
+} RolzLegEnc;
+
+static void insert_hash_enc(RolzLegEnc *z, u32 ctx, u32 pos)
+{
+    u32 *bucket = z->hash + (size_t)ctx * (size_t)z->table_size;
+    u32 c = z->hash_count[ctx];
+    bucket[c] = pos + z->base;
+    ++c;
+    if (c == z->table_size) c = 0u;
+    z->hash_count[ctx] = c;
+}
+
+static int find_len_symbol(const RolzLegEnc *z, u32 extra, u32 n292)
+{
+    u32 i;
+    for (i = 0u; i < n292; ++i) {
+        u32 b = z->len_bits[i];
+        u32 base = z->len_base[i];
+        if (b == 0u) {
+            if (extra == base) return (int)i;
+        } else if (extra >= base && extra - base < (1u << b)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int encode_extra_292(RolzLegEnc *z, u32 extra, u32 n292)
+{
+    int sym = find_len_symbol(z, extra, n292);
+    u32 nb, base, value;
+    if (sym < 0) { z->e.err = 1; return 0; }
+    sym_encode(&z->m292, &z->e, (u32)sym);
+    nb = z->len_bits[sym];
+    base = z->len_base[sym];
+    value = extra - base;
+    if (nb > 0u) {
+        if (nb >= 32u) { z->e.err = 1; return 0; }
+        z->e.range >>= nb;
+        if (z->e.range == 0u) { z->e.err = 1; return 0; }
+        z->e.low += value * z->e.range;
+        re_normalize(&z->e);
+    }
+    return !z->e.err;
+}
+
+/* Find the best recent match for the context at the current position. */
+static int find_match(RolzLegEnc *z, const u8 *in, u32 inlen, u32 in_idx,
+                      u32 ctx_hash, u32 *out_len, u32 *out_extra)
+{
+    u32 *bucket = z->hash + (size_t)ctx_hash * (size_t)z->table_size;
+    u32 cnt = z->hash_count[ctx_hash];
+    u32 max_len = inlen - in_idx;
+    u32 try_n, k;
+    u32 best_len = 0u;
+    u32 best_extra = 0u;
+
+    *out_len = 0u;
+    *out_extra = 0u;
+    if (max_len > 1024u) max_len = 1024u;
+    if (max_len < 2u) return 0;
+    try_n = z->table_size;
+    if (try_n > 64u) try_n = 64u;
+    if (try_n > cnt) try_n = cnt;
+
+    for (k = 0u; k < try_n; ++k) {
+        u32 idx;
+        u32 stored;
+        u32 src;
+        u32 l;
+        idx = (cnt - 1u - k) % z->table_size;
+        stored = bucket[idx];
+        if (stored < 4u || stored < z->base) continue;
+        src = stored - 4u;
+        if (src >= in_idx) continue;
+        l = 0u;
+        while (l < max_len && in[src + l] == in[in_idx + l]) ++l;
+        if (l >= 2u && (l >= 3u || k <= 2u)) {
+            if (l > best_len) {
+                best_len = l;
+                best_extra = k;
+                if (best_len == max_len) break;
+            }
+        }
+    }
+    if (best_len < 2u) return 0;
+    *out_len = best_len;
+    *out_extra = best_extra;
+    return 1;
+}
+
+unsigned char *rolzleg_compress(const unsigned char *in, unsigned int inlen,
+                                unsigned int model_size,
+                                unsigned int *outlen)
+{
+    RolzLegEnc z;
+    u32 table_size, shift_amount, buf_size, n292;
+    u32 in_idx = 0u, i;
+    int ok = 0;
+
     if (outlen) *outlen = 0;
     if (!in && inlen) return 0;
     if (model_size == 0u) model_size = 0x200000u;
@@ -223,51 +533,142 @@ unsigned char *rolzleg_compress_literals(const unsigned char *in,
     if (shift_amount > 200000u) shift_amount = 200000u;
     buf_size = (model_size >> 1) + shift_amount;
     if (table_size < 2u || buf_size < 2048u) return 0;
-    memset(&e, 0, sizeof(e));
-    e.low = 0;
-    e.range = 0xFFFFFFFFu;
-    for (i = 0u; i < 36u; ++i) bit_init(&is_match[i]);
-    if (!tree_init(&lit_tree, LIT_CONTEXTS)) return 0;
-    buf = (u8 *)calloc((size_t)buf_size, 1u);
-    if (!buf) { tree_free(&lit_tree); return 0; }
-    write_pos = 4u;
-    for (i = 0u; i < inlen; ++i) {
-        u32 pos = write_pos;
-        u32 prev2, prev1, ctx_index, lit_ctx;
-        if (pos >= buf_size - 1024u) {
-            if (shift_amount >= buf_size) { e.err = 1; break; }
-            memmove(buf, buf + shift_amount, (size_t)(buf_size - shift_amount));
-            write_pos -= shift_amount;
-            pos -= shift_amount;
-        }
-        prev2 = (pos >= 2u) ? (u32)buf[pos - 2u] : 0u;
-        prev1 = (pos >= 1u) ? (u32)buf[pos - 1u] : 0u;
-        ctx_index = 4u * state + (pos & 3u);
-        if (ctx_index >= 36u) { e.err = 1; break; }
-        bit_encode(&is_match[ctx_index], &e, 0);
-        lit_ctx = ((8u * (prev2 & 0xE0u)) ^ prev1) & 0x7FFu;
-        tree_encode(&lit_tree, &e, lit_ctx, (u32)in[i]);
-        buf[pos] = in[i];
-        write_pos++;
-        state = STATE_LITERAL[state];
-        if (e.err) break;
+    if (table_size > 32768u) table_size = 32768u;
+
+    memset(&z, 0, sizeof(z));
+    z.e.low = 0u;
+    z.e.range = 0xFFFFFFFFu;
+    z.table_size = table_size;
+    z.shift_amount = shift_amount;
+    z.buf_size = buf_size;
+    n292 = 0u;
+
+    for (i = 0u; i < 36u; ++i) bit_init(&z.is_match[i]);
+    for (i = 0u; i < 9u; ++i) {
+        bit_init(&z.match_flag[i]);
+        bit_init(&z.rep_flag[i]);
     }
-    if (!e.err) {
+    for (i = 0u; i < 3u; ++i) bit_init(&z.single[i]);
+    build_len_tables(table_size, z.len_bits, z.len_base, &n292);
+
+    z.buf = (u8 *)calloc((size_t)buf_size, 1u);
+    z.hash = (u32 *)calloc((size_t)HASH_CONTEXTS * (size_t)table_size,
+                           sizeof(u32));
+    if (!z.buf || !z.hash) goto done;
+    if (!sym_init(&z.m284, 3u) ||
+        !sym_init(&z.m288, 1023u) ||
+        !sym_init(&z.m292, n292) ||
+        !sym_init(&z.m296, 3u) ||
+        !tree_init(&z.lit_tree, LIT_CONTEXTS)) goto done;
+
+    z.write_pos = 4u;
+    z.base = 0u;
+    z.state = 0u;
+    z.repdist[0] = z.repdist[1] = z.repdist[2] = 1u;
+
+    while (in_idx < inlen) {
+        u32 pos, prev2, prev1, ctx_hash, ctx_index, lit_ctx;
+        u32 match_len = 0u, match_extra = 0u;
+        int have_match;
+
+        if (z.write_pos >= z.buf_size - 1024u) {
+            u32 sh = z.shift_amount;
+            if (sh >= z.buf_size) { z.e.err = 1; break; }
+            memmove(z.buf, z.buf + sh, (size_t)(z.buf_size - sh));
+            z.write_pos -= sh;
+            z.base += sh;
+        }
+        pos = z.write_pos;
+        prev2 = (pos >= 2u) ? (u32)z.buf[pos - 2u] : 0u;
+        prev1 = (pos >= 1u) ? (u32)z.buf[pos - 1u] : 0u;
+        ctx_hash = prev1 | (2u * (prev2 & 0x40u));
+        ctx_index = 4u * z.state + (pos & 3u);
+        if (ctx_index >= 36u) { z.e.err = 1; break; }
+
+        match_extra = 0u;
+        have_match = find_match(&z, in, inlen, in_idx, ctx_hash,
+                                &match_len, &match_extra);
+
+        if (have_match) {
+            u32 slot = match_len - 2u;
+            if (slot >= 1023u || (slot == 0u && match_extra > 2u))
+                have_match = 0;
+        }
+
+        if (have_match) {
+            u32 length = match_len;
+            u32 extra = match_extra;
+            u32 slot = length - 2u;
+            u32 bucket_idx, stored, src, dist;
+
+            bit_encode(&z.is_match[ctx_index], &z.e, 1);
+            bit_encode(&z.match_flag[z.state], &z.e, 0);
+            sym_encode(&z.m288, &z.e, slot);
+            if (slot == 0u) {
+                sym_encode(&z.m296, &z.e, extra);
+            } else if (!encode_extra_292(&z, extra, n292)) {
+                break;
+            }
+            bucket_idx = (z.hash_count[ctx_hash] - 1u - extra) %
+                         z.table_size;
+            stored = z.hash[(size_t)ctx_hash * z.table_size + bucket_idx];
+            src = stored - 4u;
+            dist = in_idx - src;
+            z.repdist[2] = z.repdist[1];
+            z.repdist[1] = z.repdist[0];
+            z.repdist[0] = dist;
+            z.replen[2] = z.replen[1];
+            z.replen[1] = z.replen[0];
+            z.replen[0] = length;
+            z.state = STATE_MATCH[z.state];
+            for (i = 0u; i < length; ++i) {
+                u32 dest = pos + i;
+                u32 p1, p2, c;
+                z.buf[dest] = in[in_idx + i];
+                p1 = (dest >= 1u) ? (u32)z.buf[dest - 1u] : 0u;
+                p2 = (dest >= 2u) ? (u32)z.buf[dest - 2u] : 0u;
+                c = p1 | (2u * (p2 & 0x40u));
+                insert_hash_enc(&z, c, dest);
+            }
+            z.write_pos += length;
+            in_idx += length;
+        } else {
+            u32 lit = (u32)in[in_idx];
+            bit_encode(&z.is_match[ctx_index], &z.e, 0);
+            lit_ctx = ((8u * (prev2 & 0xE0u)) ^ prev1) & 0x7FFu;
+            tree_encode(&z.lit_tree, &z.e, lit_ctx, lit);
+            z.buf[pos] = (u8)lit;
+            insert_hash_enc(&z, ctx_hash, pos);
+            z.state = STATE_LITERAL[z.state];
+            z.write_pos++;
+            in_idx++;
+        }
+    }
+
+    if (!z.e.err) {
         for (i = 0u; i < 4u; ++i) {
-            re_put(&e, (u8)(e.low >> 24));
-            e.low <<= 8;
+            re_put(&z.e, (u8)(z.e.low >> 24));
+            z.e.low <<= 8;
         }
+        ok = !z.e.err;
     }
-    free(buf);
-    tree_free(&lit_tree);
-    if (e.err) {
-        if (e.out) free(e.out);
+
+done:
+    if (z.buf) free(z.buf);
+    if (z.hash) free(z.hash);
+    sym_free(&z.m284);
+    sym_free(&z.m288);
+    sym_free(&z.m292);
+    sym_free(&z.m296);
+    tree_free(&z.lit_tree);
+    if (!ok) {
+        if (z.e.out) free(z.e.out);
         return 0;
     }
-    if (!e.out) {
-        e.out = (u8 *)malloc(1);
-        if (!e.out) return 0;
+    if (!z.e.out) {
+        z.e.out = (u8 *)malloc(1);
+        if (!z.e.out) return 0;
     }
-    if (outlen) *outlen = e.len;
-    return e.out;
+    if (outlen) *outlen = z.e.len;
+    return z.e.out;
 }
