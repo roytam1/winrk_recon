@@ -119,7 +119,11 @@ marker  u32 compressed_length  [compressed_length bytes]  u32 compressed_length
 | `0xC6` | files metadata |
 
 The compressed payload is a WinRK FastCompressor arithmetic stream decoded with
-`mem = 0x400000`, `mode = 0`, `a5 = 8`, `has_hash = 1`.
+`mem = 0x400000`, `mode = 0`, `a5 = 8`, `has_hash = 1`.  Legacy WinRK 1.14
+archives use the same framing with markers `0xA2`/`0xA4`/`0xA6` (encrypted
+`0xB2`/`0xB4`/`0xB6`) whose payload is a raw legacy ROLZ stream with
+`model_size = 0x200000`, over the compact big-endian metadata records
+described in section 5.
 
 #### Varint encoding
 
@@ -205,8 +209,8 @@ Immediately before the volume footer:
 |---:|---:|---|
 | 0 | 2 | creation date word |
 | 2 | 2 | creation time word |
-| 4 | 2 | `0x0301` |
-| 6 | 2 | format version `0x0300` |
+| 4 | 2 | format marker (`0x0301` modern v2, `0x0101` legacy 1.14) |
+| 6 | 2 | container revision (`0x0300` modern v2, `0x0100` legacy 1.14) |
 | 8 | 4 | file count |
 | 12 | 4 | files section volume index |
 | 16 | 8 | files section offset |
@@ -216,7 +220,7 @@ Immediately before the volume footer:
 | 40 | 4 | block count |
 | 44 | 4 | blocks section volume index |
 | 48 | 8 | blocks section offset |
-| 56 | 4 | flags (bit 0 = encrypted; commonly `0x100` plus feature bits) |
+| 56 | 4 | flags (bit 0 = encrypted; modern archives also set `0x100`; legacy stored archives use `0` or `1`, and legacy compressed archives set codec bits such as ROLZ `0x4`, PPMD `0x8`, BitStream `0x40`) |
 | 60 | 8 | total archive size (unencrypted archives) |
 
 All section offsets are relative to `volume_start_offset`.
@@ -293,6 +297,16 @@ frame = marker u8 | length u32 | payload[length] | length u32
 - The final volume can be smaller than the configured volume size or contain
   only the CD/footer if earlier volumes filled up.  Intermediate volumes end
   immediately before their 46-byte footer.
+
+For a multi-volume SFX archive, volume 0 is the executable `<base>.exe`
+containing the SFX stub, config block and a volume header at
+`volume_start_offset`; if the configured volume size cannot fit frames after
+the stub, volume 0 may contain only its header and footer.  Intermediate
+volumes after it are named `<base>.k01`, `<base>.k02`, ... (index 0 is the
+`.exe`), and the final volume is `<base>.rk`.  The first block record can
+still use volume `0`/offset `13` even when its actual first frame starts in
+volume `1` because the executable volume had no data space; readers skip an
+empty leading volume when locating such a block.
 
 ## 2. Encryption
 
@@ -447,7 +461,7 @@ External `.rkdict` dictionaries and custom charsets are supported; dictionary
 lookup checks the explicit directory set by `ppmd_text_set_dict_dir`,
 `RKARC_DICT_DIR`, the current directory, and the executable directory.
 
-### Legacy WinRK 1.14 codecs and container (read support)
+### Legacy WinRK 1.14 codecs and container (read/write support)
 
 WinRK 1.14 (`orig/WinRK114.exe`) writes archives with:
 
@@ -484,8 +498,33 @@ bytes.
 `rkarc` reads legacy archives if the corresponding codec is implemented:
 legacy ROLZ (`src/rolzlegdec.c`), legacy BitStream LSB/MSB
 (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) are decoded and
-verified against samples in `testdata/legacy_*.rk`. Creation still emits the
-modern WinRK v2 container/profile methods.
+verified against samples in `testdata/legacy_*.rk`.
+
+Legacy creation is enabled with `--legacy` (or `--format legacy`/`winrk114`)
+on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
+
+- File data is stored in outer type `0` blocks (`00 00` + raw bytes) and may
+  be encrypted with the legacy unsalted KDF/ECB zero padding.
+- Metadata sections use markers `0xA2`/`0xA4`/`0xA6` (encrypted
+  `0xB2`/`0xB4`/`0xB6`) carrying the compact big-endian records above,
+  compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` emits the
+  literal-token subset of the original ROLZ codec (same arithmetic coder,
+  adaptive models and literal tree) at `model_size = 0x200000`; this is
+  sufficient for metadata and decodes in both `rkarc` and WinRK 1.14.
+- The CD header uses revision bytes `0x0101`/`0x0100`; flags are `0` for
+  plain stored archives and `1` for encrypted stored archives.  Encrypted CD
+  extensions use the unsalted layout (method byte `1..7`, 20-byte verifier,
+  `u64` total archive size), not the modern `0x80 | method` salted layout.
+- Stored fragment records write the fragment size in the `field24` slot and
+  the real WinRK CRC-32; the block, fragment and file fields shrink to the
+  minimum big-endian widths needed for the value.
+- SFX wrappers and multi-volume splitting (`.k00`, `.k01`, ..., `.rk`;
+  multi-volume SFX using `.exe`, `.k01`, ..., `.rk`) use the same framing
+  and volume rules as modern archives.
+
+Legacy payload compression methods `0` (ROLZ), `1` (PPMD/PPMZ), `3`/`4`
+(BitStream LSB/MSB) remain read-only for payloads; `--legacy` creation
+accepts only stored data (`-m store`/`0`, the default).
 
 ## 6. `rkarc` implementation notes
 
@@ -507,6 +546,8 @@ modern WinRK v2 container/profile methods.
   the generic text-wrapper stream driver shared by legacy codecs.
 - `src/rolzlegdec.c`: legacy WinRK 1.14 ROLZ decoder (method 0 and legacy
   metadata sections).
+- `src/rolzlegenc.c`: literal-only legacy ROLZ encoder used for WinRK 1.14
+  metadata sections written by `--legacy`.
 - `src/bslegdec.c`: legacy WinRK 1.14 BitStream LSB/MSB decoders (methods 3/4).
 - `src/ppmdlegdec.c`: legacy WinRK 1.14 PPMD and PPMZ decoder (method 1).
 - `testdata/`: WinRK-created method samples (`method05.rk` through

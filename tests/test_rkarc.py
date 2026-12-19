@@ -286,6 +286,199 @@ def test_sfx():
             )
 
 
+def test_multivolume_sfx():
+    with tempfile.TemporaryDirectory() as td:
+        stub = Path(td) / "stub.bin"
+        stub.write_bytes(b"MZ" + b"sfx stub" * 8)
+        data_a = bytes((i * 53 + 9) & 255 for i in range(450))
+        data_b = bytes((i * 29 + 3) & 255 for i in range(450))
+        fa = Path(td) / "alpha.bin"
+        fb = Path(td) / "beta.bin"
+        fa.write_bytes(data_a)
+        fb.write_bytes(data_b)
+        arc = Path(td) / "multi.exe"
+        res = run(["create-sfx", "-v", "600", arc, stub, fa, fb])
+        out1 = Path(td) / "out_exe"
+        ext1 = run(["extract", arc, out1])
+        rk = Path(td) / "multi.rk"
+        out2 = Path(td) / "out_rk"
+        ext2 = run(["extract", rk, out2])
+        ga = find_one(out1, "alpha.bin")
+        gb = find_one(out1, "beta.bin")
+        check(
+            res.returncode == 0
+            and (Path(td) / "multi.k01").exists()
+            and rk.exists()
+            and ext1.returncode == 0 and ext2.returncode == 0
+            and ga is not None and ga.read_bytes() == data_a
+            and gb is not None and gb.read_bytes() == data_b,
+            "multi-volume SFX roundtrip",
+        )
+
+        data_c = bytes((i * 97 + 13) & 255 for i in range(900))
+        fc = Path(td) / "gamma.bin"
+        fc.write_bytes(data_c)
+        earc = Path(td) / "enc.exe"
+        res = run(
+            ["create-sfx", "-v", "500", "-e", "aes256", "-p", "testpass",
+             earc, stub, fc]
+        )
+        out3 = Path(td) / "out_enc"
+        ext3 = run(["extract", "-p", "testpass", earc, out3])
+        g3 = find_one(out3, "gamma.bin")
+        check(
+            res.returncode == 0
+            and (Path(td) / "enc.k01").exists()
+            and (Path(td) / "enc.rk").exists()
+            and ext3.returncode == 0
+            and g3 is not None and g3.read_bytes() == data_c,
+            "multi-volume encrypted SFX roundtrip",
+        )
+
+
+def test_legacy_create():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        empty = t / "empty.bin"
+        empty.write_bytes(b"")
+        text = t / "alpha.txt"
+        text.write_text("legacy WinRK text\n" * 80)
+        binary = t / "beta.bin"
+        binary.write_bytes(bytes((i * 29 + 7) & 255 for i in range(4000)))
+
+        arc = t / "legacy.rk"
+        res = run(["create", "--legacy", arc, text, binary, empty])
+        data = arc.read_bytes()
+        cd = data.rfind(b"\xcd", 0, len(data) - 46)
+        header = data[cd + 5:cd + 5 + 68] if cd >= 0 else b""
+        pos = 13
+        markers = []
+        while cd >= 0 and pos < cd:
+            markers.append(data[pos])
+            pos += 9 + int.from_bytes(data[pos + 1:pos + 5], "little")
+        out = t / "out_legacy"
+        ext = run(["extract", arc, out])
+        check(
+            res.returncode == 0
+            and header[4:8] == b"\x01\x01\x00\x01"
+            and markers == [0xA0, 0xA0, 0xA0, 0xA2, 0xA4, 0xA6]
+            and ext.returncode == 0
+            and same_file(find_one(out, "alpha.txt"), text)
+            and same_file(find_one(out, "beta.bin"), binary)
+            and find_one(out, "empty.bin") is not None
+            and find_one(out, "empty.bin").stat().st_size == 0,
+            "create/extract legacy stored archive",
+        )
+
+        bad_method = run(["create", "--legacy", "-m", "11", t / "bad.rk", text])
+        check(bad_method.returncode != 0, "reject compressed payload for legacy create")
+
+        # Legacy unsalted encryption with every cipher.
+        for cipher in CIPHERS:
+            earc = t / f"legacy_{cipher}.rk"
+            res = run(
+                ["create", "--legacy", "-m", "store", "-e", cipher,
+                 "-p", "testpass", earc, text]
+            )
+            eout = t / f"out_{cipher}"
+            ext = run(["extract", "-p", "testpass", earc, eout])
+            check(
+                res.returncode == 0
+                and ext.returncode == 0
+                and same_file(find_one(eout, "alpha.txt"), text),
+                f"legacy encrypted roundtrip {cipher}",
+            )
+        wrong = run(["list", "-p", "wrong", t / "legacy_rijndael-256.rk"])
+        check(wrong.returncode != 0, "reject wrong password on legacy archive")
+
+        pwfile = t / "legacy_utf8_pw.txt"
+        pwfile.write_bytes("caf\u00e9\u5bc6\u7801".encode("utf-8"))
+        uarc = t / "legacy_utf8.rk"
+        res = run(
+            ["create", "--legacy", "-e", "square",
+             "--password-file-utf8", pwfile, uarc, text]
+        )
+        uout = t / "out_legacy_utf8"
+        ext = run(
+            ["extract", "--password-file-utf8", pwfile, uarc, uout]
+        )
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and same_file(find_one(uout, "alpha.txt"), text),
+            "legacy Unicode password KDF",
+        )
+
+        stub = t / "stub.sfx"
+        stub.write_bytes(b"MZ" + b"legacy sfx stub" * 16)
+        sfx = t / "legacy_setup.exe"
+        res = run(["create-sfx", "--legacy", sfx, stub, text, binary])
+        sout = t / "out_sfx"
+        ext = run(["extract", sfx, sout])
+        check(
+            res.returncode == 0
+            and ext.returncode == 0
+            and same_file(find_one(sout, "alpha.txt"), text)
+            and same_file(find_one(sout, "beta.bin"), binary),
+            "create/extract legacy SFX",
+        )
+
+        # Legacy multi-volume plain, encrypted and multi-volume SFX.
+        multi = t / "legacy_multi.rk"
+        res = run(["create", "--legacy", "-v", "600", multi, text, binary])
+        mout = t / "out_multi"
+        ext = run(["extract", multi, mout])
+        check(
+            res.returncode == 0
+            and (t / "legacy_multi.k00").exists()
+            and (t / "legacy_multi.k01").exists()
+            and ext.returncode == 0
+            and same_file(find_one(mout, "alpha.txt"), text)
+            and same_file(find_one(mout, "beta.bin"), binary),
+            "create/extract legacy multi-volume",
+        )
+
+        multi_enc = t / "legacy_multi_enc.rk"
+        res = run(
+            ["create", "--legacy", "-v", "600", "-e", "twofish-256",
+             "-p", "testpass", multi_enc, text, binary]
+        )
+        meout = t / "out_multi_enc"
+        ext = run(["extract", "-p", "testpass", multi_enc, meout])
+        check(
+            res.returncode == 0
+            and (t / "legacy_multi_enc.k00").exists()
+            and ext.returncode == 0
+            and same_file(find_one(meout, "alpha.txt"), text)
+            and same_file(find_one(meout, "beta.bin"), binary),
+            "create/extract legacy multi-volume encrypted",
+        )
+
+        msfx = t / "legacy_multi.exe"
+        res = run(["create-sfx", "--legacy", "-v", "600", msfx, stub,
+                   text, binary])
+        msout = t / "out_multi_sfx"
+        ext = run(["extract", msfx, msout])
+        check(
+            res.returncode == 0
+            and (t / "legacy_multi.k01").exists()
+            and (t / "legacy_multi.rk").exists()
+            and ext.returncode == 0
+            and same_file(find_one(msout, "alpha.txt"), text)
+            and same_file(find_one(msout, "beta.bin"), binary),
+            "create/extract legacy multi-volume SFX",
+        )
+
+        empty_arc = t / "legacy_empty.rk"
+        res = run(["create", "--legacy", empty_arc])
+        lst = run(["list", empty_arc])
+        ext = run(["extract", empty_arc, t / "out_empty"])
+        check(
+            res.returncode == 0 and lst.returncode == 0
+            and lst.stdout.strip() == "" and ext.returncode == 0,
+            "legacy empty archive",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -423,7 +616,9 @@ def main():
     test_multivolume_create()
     test_create_roundtrip()
     test_encrypted_roundtrip()
+    test_legacy_create()
     test_sfx()
+    test_multivolume_sfx()
     test_empty_archives()
     test_password_sources()
     print(f"\n{passed} passed, {failed} failed")

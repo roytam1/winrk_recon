@@ -32,8 +32,8 @@ mingw32-make test
 ## Usage
 
 ```
-rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] <archive.rk> [<file>...]
-rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> [<file>...]
+rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--legacy] <archive.rk> [<file>...]
+rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--legacy] <out.exe> <stub.exe> [<file>...]
 rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
 rkarc list [-p <password>] <archive.rk|archive.exe>
 ```
@@ -55,14 +55,25 @@ also auto-detects UTF-8, UTF-16LE, and UTF-16BE BOMs; console
 `--password-prompt` reads Unicode input directly.
 
 Adding `-v`/`--volume-size <bytes>` (accepting `k`/`m` suffixes) creates a
-multi-volume `.rk` archive split into sibling `<base>.k00`, `<base>.k01`, ...
-volumes plus the final `<base>.rk`.  Extraction and listing automatically
-load the sibling volumes for both plain and encrypted archives.
+multi-volume archive split into sibling `<base>.k00`, `<base>.k01`, ...
+volumes plus the final `<base>.rk`.  For `create-sfx`, volume 0 is the SFX
+executable `<out.exe>`, intermediate volumes start at `<base>.k01`, and the
+final archive is `<base>.rk`.  Extraction and listing automatically load the
+sibling volumes for both plain and encrypted archives, whether invoked on
+the final `.rk` or on the SFX `.exe`.
+
+`--legacy` (or `--format legacy` / `--format winrk114`; `--format modern`
+selects the default) makes `create`/`create-sfx` write a WinRK 1.14 archive
+instead of the modern v2 container.  Legacy creation stores file data
+(`-m store`/`0` only), compresses the legacy metadata sections with ROLZ,
+and supports the legacy unsalted encryption scheme, SFX wrappers, and
+multi-volume splitting.  `--format v2` is an alias for `modern`.
 
 Examples:
 
 ```
 rkarc create test.rk hello.txt data.bin
+rkarc create --legacy old.rk hello.txt data.bin
 rkarc create -m 11 test.rk hello.txt data.bin
 rkarc create -m 11 -e twofish-256 -p secret enc.rk hello.txt
 rkarc create -v 1m big.rk file1.bin file2.bin
@@ -77,26 +88,34 @@ rkarc extract setup.exe out
 
 ## Format / compatibility notes
 
-* Archives use the WinRK v2/format-3 container layout: 13-byte volume header,
-  `0xA0` data-block frames, `0xC2`/`0xC4`/`0xC6` compressed metadata sections
-  (FastCompressor arithmetic-coded streams, implemented bit-exactly in
-  `src/fastdec.c`), `0xCD` archive directory header and `0xAC` volume footer
-  with the WinRK SHA-1 volume checksum.
+* Archives use the WinRK v2/format-3 container layout by default: 13-byte
+  volume header, `0xA0` data-block frames, `0xC2`/`0xC4`/`0xC6` compressed
+  metadata sections (FastCompressor arithmetic-coded streams, implemented
+  bit-exactly in `src/fastdec.c`), `0xCD` archive directory header and
+  `0xAC` volume footer with the WinRK SHA-1 volume checksum.
+  `--legacy`/`--format legacy` instead writes the WinRK 1.14 container:
+  `0xA2`/`0xA4`/`0xA6` metadata sections compressed with legacy ROLZ,
+  compact big-endian metadata records, stored data blocks, and legacy CD
+  revision/encryption metadata.
 * File payloads created by `rkarc` are stored (`0x00` method) by default and
   can be compressed with `-m` using the WinRK codecs below; created archives
   are readable by the original WinRK and by this tool.
-* Legacy WinRK 1.14 archives are also readable: markers
+* Legacy WinRK 1.14 archives can be read and created: markers
   `0xA2`/`0xA4`/`0xA6` with big-endian field metadata and legacy codecs
-  (ROLZ method 0, PPMD/PPMZ method 1, BitStream LSB/MSB methods 3/4).
-  The legacy samples in `testdata/legacy_*.rk` verify these paths.
+  (ROLZ method 0, PPMD/PPMZ method 1, BitStream LSB/MSB methods 3/4), plus
+  legacy unsalted encryption.  `--legacy` creation uses stored file blocks
+  and ROLZ-compressed metadata; legacy compressed payload methods remain
+  read-only.  The legacy samples in `testdata/legacy_*.rk` verify reading.
 * Archive encryption is supported for both formats:
-  - legacy WinRK 1.14 unsalted encryption is readable (`testdata/enc_*.rk`),
+  - legacy WinRK 1.14 unsalted encryption is readable and writable with
+    `--legacy` (`testdata/enc_*.rk`),
   - current WinRK salted encryption is readable (`testdata/enccur_*.rk`),
   - encrypted empty archives are readable,
   - `rkarc create`/`create-sfx` with `-e <cipher> -p <password>` writes
-    modern WinRK v2 salted-encrypted archives using a random salt; these
-    created encrypted archives were also verified by extracting them with
-    the original WinRK executable.
+    modern WinRK v2 salted-encrypted archives using a random salt, or
+    legacy unsalted-encrypted archives when `--legacy` is also given;
+    both forms were verified by extracting them with the original WinRK
+    executables.
   All encrypted test samples use password `testpass`.
   Ciphers: `square` (1), `rijndael-128`/`aes` (2), `rijndael-192` (3),
   `rijndael-256` (4), `twofish-128` (5), `twofish-192` (6), `twofish-256` (7).
@@ -111,8 +130,11 @@ rkarc extract setup.exe out
   supported.
 * Multi-volume `.rk` archives are supported: `extract`/`list` load sibling
   `.k00`, `.k01`, ... volumes, and `create -v <bytes>` splits data and
-  metadata frames across volumes.  Legacy and encrypted multi-volume archives
-  are handled; multi-volume SFX archives are not implemented.
+  metadata frames across volumes.  Multi-volume SFX archives are supported too:
+  volume 0 is the executable stub/volume, intermediate volumes are `.k01`,
+  `.k02`, ..., and the final volume is `<base>.rk`.  Legacy, encrypted and
+  multi-volume SFX archives are handled, and `--legacy` creation works with
+  `-v` for plain, encrypted and SFX archives.
 * Compression and decompression support the standard WinRK archive codecs:
   - stored blocks (method 0, default),
   - PWCM (method 5) in `src/pwcmdec.c` - real context-mixing encoder,
@@ -129,7 +151,8 @@ rkarc extract setup.exe out
     reconstructed from `rk_english.sfx`) - real match-finding encoder,
   - legacy WinRK 1.14 ROLZ (`src/rolzlegdec.c`), BitStream LSB/MSB
     (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) decoders for
-    reading old archives.
+    reading old archives, plus `src/rolzlegenc.c` for legacy metadata
+    written by `--legacy`.
 * Creation method selector:
   `rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]`
   Methods: `store`/`0`, `pwcm`/`5`, `fpw1`..`fpw4`/`6`..`9`, `fast`/`rolz2`/`11`,
@@ -142,6 +165,6 @@ rkarc extract setup.exe out
   password-source options.
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
-  Legacy archive extraction is supported; archive creation continues to use
-  the modern WinRK v2 container and codecs.
+  Legacy WinRK 1.14 creation supports stored file blocks and ROLZ-compressed
+  metadata only; legacy compressed payload methods 0/1/3/4 are read-only.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

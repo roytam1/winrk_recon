@@ -53,6 +53,7 @@ extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
                                  unsigned char *out, unsigned int outlen);
 
 #include "rolzlegdec.h"
+#include "rolzlegenc.h"
 #include "bslegdec.h"
 #include "ppmdlegdec.h"
 #include "rkcrypt.h"
@@ -589,6 +590,438 @@ static int write_section(FILE *out, u8 marker, const MBuf *raw,
     return 1;
 }
 
+static int u64_be_width(U64 v)
+{
+    int n = 1;
+    if (v.hi == 0) {
+        u32 x = v.lo;
+        n = 0;
+        do { n++; x >>= 8; } while (x != 0);
+        return n;
+    }
+    n = 4;
+    while (v.hi != 0) { n++; v.hi >>= 8; }
+    if (n > 8) n = 8;
+    return n;
+}
+
+static void mb_put_be(MBuf *b, U64 v, int n)
+{
+    int i;
+    for (i = n - 1; i >= 0; i--) {
+        u32 byte;
+        if (i >= 4) byte = (v.hi >> ((i - 4) * 8)) & 0xFFu;
+        else byte = (v.lo >> (i * 8)) & 0xFFu;
+        mb_putc(b, (int)byte);
+    }
+}
+
+static int write_section_legacy(FILE *out, u8 plain_marker, const MBuf *raw,
+                                const RkBlockCipher *cipher)
+{
+    unsigned int clen = 0;
+    u8 *comp;
+    u8 marker = plain_marker;
+    comp = rolzleg_compress_literals(raw->p, raw->len, 0x200000u, &clen);
+    if (!comp) return 0;
+    if (cipher) {
+        u32 elen = 0;
+        u8 *enc = rk_encrypt_zeros(cipher, comp, clen, &elen);
+        free(comp);
+        if (!enc) return 0;
+        comp = enc;
+        clen = elen;
+        marker = (u8)(marker | 0x10u);
+    }
+    fputc(marker, out);
+    fput32le(out, clen);
+    if (clen && fwrite(comp, 1, clen, out) != clen) {
+        free(comp);
+        return 0;
+    }
+    fput32le(out, clen);
+    free(comp);
+    return 1;
+}
+
+static int cmd_create_legacy(const char *arcname, const char *sfx_template,
+                             int method, int enc_method,
+                             const char *password, int password_utf8,
+                             int nfiles, char **names)
+{
+    FILE *out;
+    RkFile *files;
+    U64 *blockoff;
+    u32 i;
+    int argi;
+    U64 total_size;
+    U64 cd_size_pos, hash_pos, base_offset;
+    MBuf bblk, bfrag, bfile;
+    U64 off_blocks, off_frags, off_files;
+    SYSTEMTIME now;
+    u16 nowdate, nowtime;
+    int ok = 0;
+    RkBlockCipher cipher;
+    int do_enc = 0;
+    int keylen = 0;
+    u8 key[32];
+    u8 verifier[20];
+    u32 body_len = 68;
+    u32 cd_flags = 0;
+
+    memset(&cipher, 0, sizeof(cipher));
+    if (method != 0) {
+        fprintf(stderr, "rkarc: legacy archive creation supports stored data only\n");
+        return 1;
+    }
+    if (enc_method) {
+        if (!password) {
+            fprintf(stderr, "rkarc: --encrypt requires --password\n");
+            return 1;
+        }
+        keylen = rk_cipher_keylen(enc_method);
+        if (keylen <= 0) {
+            fprintf(stderr, "rkarc: unsupported encryption method\n");
+            return 1;
+        }
+        if (password_utf8)
+            rk_kdf_legacy_utf8(enc_method, password, key);
+        else
+            rk_kdf_legacy(enc_method, password, key);
+        rk_verifier(key, (u32)keylen, verifier);
+        if (!rk_block_setkey(&cipher, enc_method, key, (u32)keylen)) {
+            fprintf(stderr, "rkarc: cannot initialize cipher\n");
+            return 1;
+        }
+        do_enc = 1;
+        body_len = 89u;
+        cd_flags |= 1u;
+    }
+
+    files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
+    blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
+    memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
+    memset(blockoff, 0, sizeof(U64) * (nfiles ? nfiles : 1));
+    mb_init(&bblk);
+    mb_init(&bfrag);
+    mb_init(&bfile);
+
+    for (argi = 0; argi < nfiles; argi++) {
+        const char *path = names[argi];
+        WIN32_FIND_DATAA fd;
+        HANDLE hf;
+        u32 szlo, szhi;
+
+        hf = FindFirstFileA(path, &fd);
+        if (hf == INVALID_HANDLE_VALUE) {
+            fprintf(stderr, "rkarc: cannot find '%s'\n", path);
+            goto done;
+        }
+        FindClose(hf);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            fprintf(stderr, "rkarc: '%s' is a directory\n", path);
+            goto done;
+        }
+        files[argi].size.lo = fd.nFileSizeLow;
+        files[argi].size.hi = fd.nFileSizeHigh;
+        files[argi].attr = fd.dwFileAttributes ? (fd.dwFileAttributes & 0xFFFFu) | 0x20u : 0x20u;
+        {
+            SYSTEMTIME st;
+            u16 dw, tw;
+            FileTimeToSystemTime(&fd.ftLastWriteTime, &st);
+            dw = rk_date_word(&st);
+            tw = rk_time_word(&st);
+            files[argi].t4[0] = (u8)(dw >> 8);
+            files[argi].t4[1] = (u8)(dw & 0xFF);
+            files[argi].t4[2] = (u8)(tw >> 8);
+            files[argi].t4[3] = (u8)(tw & 0xFF);
+        }
+        {
+            const char *s = path;
+            char *d;
+            size_t k;
+            int absolute = 0;
+            if (s[0] && s[1] == ':') { s += 2; absolute = 1; }
+            if (*s == '\\' || *s == '/') absolute = 1;
+            if (absolute) {
+                const char *base = s;
+                while (*s) {
+                    if (*s == '\\' || *s == '/') base = s + 1;
+                    s++;
+                }
+                s = base;
+            } else {
+                while (*s == '\\' || *s == '/') s++;
+                if (s[0] == '.' && (s[1] == '\\' || s[1] == '/')) s += 2;
+                while (s[0] == '.' && s[1] == '\\') s += 2;
+            }
+            d = xstrdup(s);
+            for (k = 0; d[k]; k++) if (d[k] == '/') d[k] = '\\';
+            files[argi].name = d;
+        }
+        szlo = files[argi].size.lo;
+        szhi = files[argi].size.hi;
+        if (szhi != 0 || szlo > 0xFFFFFFFCu) {
+            fprintf(stderr, "rkarc: file too large: '%s'\n", path);
+            goto done;
+        }
+    }
+
+    out = fopen(arcname, "w+b");
+    if (!out) {
+        fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
+        goto done;
+    }
+
+    base_offset.lo = 0;
+    base_offset.hi = 0;
+    if (sfx_template) {
+        FILE *tf = fopen(sfx_template, "rb");
+        u8 cbuf[16384];
+        size_t got;
+        long pos;
+        if (!tf) { fclose(out); fprintf(stderr, "rkarc: cannot open SFX template '%s'\n", sfx_template); goto done; }
+        while ((got = fread(cbuf, 1, sizeof(cbuf), tf)) > 0) {
+            if (fwrite(cbuf, 1, got, out) != got) { fclose(tf); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done; }
+        }
+        if (ferror(tf)) { fclose(tf); fclose(out); fprintf(stderr, "rkarc: read error\n"); goto done; }
+        fclose(tf);
+        fputc(4, out);
+        fputc(0, out);
+        fputc('.', out);
+        fputc(0, out);
+        fputc(0, out);
+        pos = ftell(out);
+        if (pos < 0) { fclose(out); goto done; }
+        base_offset.lo = (u32)pos;
+    }
+
+    /* volume header */
+    fputc(0xAA, out);
+    fput32le(out, 4);
+    fput32le(out, 0xDABBAD00u);
+    fput32le(out, 4);
+
+    /* one stored data block per file */
+    for (i = 0; i < (u32)nfiles; i++) {
+        FILE *in;
+        RkCrc crc;
+        u32 fsz = files[i].size.lo;
+        u8 *raw;
+        u8 *payload;
+        u32 plen;
+        long pos;
+
+        in = fopen(names[i], "rb");
+        if (!in) {
+            fclose(out);
+            fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]);
+            goto done;
+        }
+        raw = (u8*)xmalloc(fsz ? fsz : 1);
+        if (fsz && fread(raw, 1, fsz, in) != fsz) {
+            fclose(in);
+            free(raw);
+            fclose(out);
+            fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
+            goto done;
+        }
+        fclose(in);
+        crc_init(&crc);
+        crc_update(&crc, raw, fsz);
+        files[i].crc = crc_final(&crc);
+
+        plen = fsz + 2u;
+        if (plen < fsz) {
+            free(raw);
+            fclose(out);
+            fprintf(stderr, "rkarc: file too large: '%s'\n", names[i]);
+            goto done;
+        }
+        payload = (u8*)xmalloc(plen);
+        payload[0] = 0;
+        payload[1] = 0;
+        if (fsz) memcpy(payload + 2, raw, fsz);
+        free(raw);
+        if (do_enc) {
+            u32 elen = 0;
+            u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
+            free(payload);
+            if (!enc) {
+                fclose(out);
+                fprintf(stderr, "rkarc: encryption failed\n");
+                goto done;
+            }
+            payload = enc;
+            plen = elen;
+        }
+        pos = ftell(out);
+        if (pos < 0 || (u32)(pos - (long)base_offset.lo) > 0xFFFFFFFFu) {
+            free(payload);
+            fclose(out);
+            fprintf(stderr, "rkarc: write error\n");
+            goto done;
+        }
+        blockoff[i].lo = (u32)(pos - (long)base_offset.lo);
+        blockoff[i].hi = 0;
+        fputc(do_enc ? 0xB0 : 0xA0, out);
+        fput32le(out, plen);
+        if (plen && fwrite(payload, 1, plen, out) != plen) {
+            free(payload);
+            fclose(out);
+            fprintf(stderr, "rkarc: write error\n");
+            goto done;
+        }
+        fput32le(out, plen);
+        free(payload);
+        if (ferror(out)) {
+            fclose(out);
+            fprintf(stderr, "rkarc: write error\n");
+            goto done;
+        }
+    }
+
+    /* legacy metadata: compact big-endian field encodings */
+    for (i = 0; i < (u32)nfiles; i++) {
+        int noff = u64_be_width(blockoff[i]);
+        u32 h;
+        if (noff > 8) { fclose(out); goto done; }
+        h = (u32)(((noff - 1) << 2)); /* n0 = 1 for volume index 0 */
+        mb_putc(&bblk, (int)h);
+        mb_putc(&bblk, 0);
+        mb_put_be(&bblk, blockoff[i], noff);
+    }
+    for (i = 0; i < (u32)nfiles; i++) {
+        U64 idx, sz;
+        int n0, n16, n24, n4;
+        u32 h1, h2;
+        idx.lo = i; idx.hi = 0;
+        sz = files[i].size;
+        n0 = u64_be_width(idx);
+        n16 = u64_be_width(sz);
+        n24 = n16;
+        n4 = u64_be_width(idx);
+        if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4) { fclose(out); goto done; }
+        h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
+        h2 = (u32)(n4 - 1); /* start offset is 0 -> one byte */
+        mb_putc(&bfrag, (int)h1);
+        mb_put_be(&bfrag, idx, n0);
+        mb_put_be(&bfrag, sz, n16);
+        mb_put_be(&bfrag, sz, n24);
+        mb_putc(&bfrag, (int)h2);
+        mb_put_be(&bfrag, idx, n4);
+        mb_putc(&bfrag, 0);
+        mb_putc(&bfrag, (int)((files[i].crc >> 24) & 0xFFu));
+        mb_putc(&bfrag, (int)((files[i].crc >> 16) & 0xFFu));
+        mb_putc(&bfrag, (int)((files[i].crc >> 8) & 0xFFu));
+        mb_putc(&bfrag, (int)(files[i].crc & 0xFFu));
+    }
+    for (i = 0; i < (u32)nfiles; i++) {
+        int nsz = u64_be_width(files[i].size);
+        size_t k;
+        if (nsz > 8) { fclose(out); goto done; }
+        for (k = 0; files[i].name[k]; k++) mb_putc(&bfile, files[i].name[k] & 0xFF);
+        mb_putc(&bfile, 0);
+        mb_putc(&bfile, (int)((nsz - 1) & 7));
+        mb_put_be(&bfile, files[i].size, nsz);
+        mb_putmem(&bfile, files[i].t4, 4);
+        mb_putmem(&bfile, files[i].t4, 4);
+        mb_putmem(&bfile, "\0\0\0\0", 4);
+        mb_putc(&bfile, (int)(files[i].attr & 0xFFu));
+    }
+
+    off_blocks.lo = off_blocks.hi = 0;
+    off_frags.lo = off_frags.hi = 0;
+    off_files.lo = off_files.hi = 0;
+    if (nfiles > 0) {
+        off_blocks.lo = (u32)(ftell(out) - (long)base_offset.lo);
+        off_blocks.hi = 0;
+        if (!write_section_legacy(out, 0xA2, &bblk, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+        off_frags.lo = (u32)(ftell(out) - (long)base_offset.lo);
+        off_frags.hi = 0;
+        if (!write_section_legacy(out, 0xA4, &bfrag, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+        off_files.lo = (u32)(ftell(out) - (long)base_offset.lo);
+        off_files.hi = 0;
+        if (!write_section_legacy(out, 0xA6, &bfile, do_enc ? &cipher : 0)) { fclose(out); goto done; }
+    }
+
+    /* archive CD header (legacy 1.14 style) */
+    GetSystemTime(&now);
+    nowdate = rk_date_word(&now);
+    nowtime = rk_time_word(&now);
+    fputc(0xCD, out);
+    fput32le(out, body_len);
+    fput16le(out, nowdate);
+    fput16le(out, nowtime);
+    fput16le(out, 0x0101);
+    fput16le(out, 0x0100);
+    fput32le(out, (u32)nfiles);
+    fput32le(out, 0);
+    fput64le(out, off_files);
+    fput32le(out, (u32)nfiles);
+    fput32le(out, 0);
+    fput64le(out, off_frags);
+    fput32le(out, (u32)nfiles);
+    fput32le(out, 0);
+    fput64le(out, off_blocks);
+    fput32le(out, cd_flags);
+    if (do_enc) {
+        fputc(enc_method, out);
+        if (fwrite(verifier, 1, 20, out) != 20) { fclose(out); goto done; }
+    }
+    cd_size_pos.lo = (u32)ftell(out);
+    cd_size_pos.hi = 0;
+    { U64 z; z.lo = 0; z.hi = 0; fput64le(out, z); }
+    fput32le(out, body_len);
+
+    /* volume footer */
+    fputc(0xAC, out);
+    fput32le(out, 32);
+    fput64le(out, base_offset);
+    fput32le(out, 0);
+    hash_pos.lo = (u32)ftell(out);
+    hash_pos.hi = 0;
+    for (i = 0; i < 20; i++) fputc(0, out);
+    fput32le(out, 32);
+    fputc(2, out);
+    fputc(0, out);
+    fputc(0, out);
+    fputc('R', out);
+    fputc('K', out);
+    {
+        long total_len = ftell(out);
+        Sha1 sha;
+        u8 rd[32768];
+        size_t n;
+        if (total_len < 0) { fclose(out); goto done; }
+        total_size.lo = (u32)total_len;
+        total_size.hi = 0;
+        if (fseek(out, (long)base_offset.lo, SEEK_SET) != 0) { fclose(out); goto done; }
+        sha1_init(&sha);
+        while ((n = fread(rd, 1, sizeof(rd), out)) > 0)
+            sha1_update(&sha, rd, (u32)n);
+        sha1_final(&sha);
+        if (fseek(out, (long)hash_pos.lo, SEEK_SET) != 0) { fclose(out); goto done; }
+        for (i = 0; i < 5; i++) fput32le(out, sha.st[i]);
+        if (fseek(out, (long)cd_size_pos.lo, SEEK_SET) != 0) { fclose(out); goto done; }
+        fput64le(out, total_size);
+        if (fclose(out) != 0) goto done;
+    }
+    ok = 1;
+
+done:
+    mb_free(&bblk);
+    mb_free(&bfrag);
+    mb_free(&bfile);
+    if (files) {
+        for (argi = 0; argi < nfiles; argi++) free(files[argi].name);
+        free(files);
+    }
+    free(blockoff);
+    if (ok) printf("Created legacy archive '%s' with %d file(s).\n", arcname, nfiles);
+    return ok ? 0 : 1;
+}
+
 static int parse_method(const char *s)
 {
     if (!strcmp(s, "store") || !strcmp(s, "stored") || !strcmp(s, "0")) return 0;
@@ -663,15 +1096,55 @@ static u8 *make_section_payload(const MBuf *raw, int do_enc,
     return comp;
 }
 
+static u8 *make_section_payload_legacy(const MBuf *raw, int do_enc,
+                                       const RkBlockCipher *cipher, u32 *outlen)
+{
+    u32 clen = 0;
+    unsigned int cl = 0;
+    u8 *comp = rolzleg_compress_literals(raw->p, raw->len, 0x200000u, &cl);
+    clen = (u32)cl;
+    if (!comp) return 0;
+    if (do_enc) {
+        u32 elen = 0;
+        u8 *enc = rk_encrypt_zeros(cipher, comp, clen, &elen);
+        free(comp);
+        if (!enc) return 0;
+        comp = enc;
+        clen = elen;
+    }
+    *outlen = clen;
+    return comp;
+}
+
 typedef struct {
     FILE *f;
     const char *arcname;
+    const char *sfx_template;
+    int is_sfx;
+    U64 base;
     u32 volume_size;
     u32 index;
     U64 prev_total;
 } RkVolWriter;
 
 static char *rk_volume_name(const char *arcname, u32 idx, u32 nvols);
+
+static char *rk_replace_ext(const char *path, const char *ext)
+{
+    size_t len, i, base_len;
+    char *s;
+    len = strlen(path);
+    base_len = len;
+    for (i = len; i > 0; i--) {
+        char c = path[i - 1u];
+        if (c == '.') { base_len = i - 1u; break; }
+        if (c == '\\' || c == '/') break;
+    }
+    s = (char*)xmalloc(base_len + strlen(ext) + 1u);
+    memcpy(s, path, base_len);
+    strcpy(s + base_len, ext);
+    return s;
+}
 
 static char *rk_temp_volume_name(const char *arcname, u32 idx)
 {
@@ -684,6 +1157,37 @@ static int vw_open_volume(RkVolWriter *vw)
     FILE *f = fopen(nm, "w+b");
     free(nm);
     if (!f) return 0;
+    vw->base.lo = 0;
+    vw->base.hi = 0;
+    if (vw->index == 0 && vw->is_sfx) {
+        FILE *tf = fopen(vw->sfx_template, "rb");
+        u8 cbuf[16384];
+        size_t got;
+        long pos;
+        if (!tf) {
+            fprintf(stderr, "rkarc: cannot open SFX template '%s'\n", vw->sfx_template);
+            fclose(f);
+            return 0;
+        }
+        while ((got = fread(cbuf, 1, sizeof(cbuf), tf)) > 0) {
+            if (fwrite(cbuf, 1, got, f) != got) {
+                fclose(tf);
+                fclose(f);
+                return 0;
+            }
+        }
+        if (ferror(tf)) { fclose(tf); fclose(f); return 0; }
+        fclose(tf);
+        /* SFX configuration block: varint32 length 4, flags 0, dest ".", empty command */
+        fputc(4, f);
+        fputc(0, f);
+        fputc('.', f);
+        fputc(0, f);
+        fputc(0, f);
+        pos = ftell(f);
+        if (pos < 0) { fclose(f); return 0; }
+        vw->base.lo = (u32)pos;
+    }
     fputc(0xAA, f);
     fput32le(f, 4);
     fput32le(f, 0xDABBAD00u);
@@ -708,7 +1212,7 @@ static int vw_finish_volume(RkVolWriter *vw, int has_cd, U64 cd_size_pos)
     if (footer_pos < 0) return 0;
     fputc(0xAC, vw->f);
     fput32le(vw->f, 32);
-    { U64 z; z.lo = 0; z.hi = 0; fput64le(vw->f, z); }
+    fput64le(vw->f, vw->base);
     fput32le(vw->f, vw->index);
     hash_pos = ftell(vw->f);
     for (i = 0; i < 20; i++) fputc(0, vw->f);
@@ -721,7 +1225,9 @@ static int vw_finish_volume(RkVolWriter *vw, int has_cd, U64 cd_size_pos)
     if (fflush(vw->f) != 0) { fclose(vw->f); vw->f = 0; return 0; }
     total_len = ftell(vw->f);
     if (total_len < 0) { fclose(vw->f); vw->f = 0; return 0; }
-    if (fseek(vw->f, 0, SEEK_SET) != 0) { fclose(vw->f); vw->f = 0; return 0; }
+    if (fseek(vw->f, (long)vw->base.lo, SEEK_SET) != 0) {
+        fclose(vw->f); vw->f = 0; return 0;
+    }
     sha1_init(&sha);
     while ((n = fread(rd, 1, sizeof(rd), vw->f)) > 0)
         sha1_update(&sha, rd, (u32)n);
@@ -806,14 +1312,18 @@ static int vw_write_stream(RkVolWriter *vw, const u8 *data, u32 len,
 
 static int vw_write_section(RkVolWriter *vw, MBuf *raw, u8 plain_marker,
                             int do_enc, const RkBlockCipher *cipher,
-                            u32 *out_vol, U64 *out_off)
+                            int legacy, u32 *out_vol, U64 *out_off)
 {
     u32 clen = 0;
-    u8 *payload = make_section_payload(raw, do_enc, cipher, &clen);
+    u8 *payload;
+    if (legacy)
+        payload = make_section_payload_legacy(raw, do_enc, cipher, &clen);
+    else
+        payload = make_section_payload(raw, do_enc, cipher, &clen);
     if (!payload) return 0;
     if (!vw_prepare_stream(vw, do_enc)) { free(payload); return 0; }
     *out_vol = vw->index;
-    out_off->lo = (u32)ftell(vw->f);
+    out_off->lo = (u32)(ftell(vw->f) - (long)vw->base.lo);
     out_off->hi = 0;
     if (!vw_write_stream(vw, payload, clen,
                          (u8)(plain_marker | (do_enc ? 0x10u : 0u)), do_enc)) {
@@ -889,9 +1399,83 @@ static void rk_cleanup_stale_volumes(const char *arcname, u32 keep_count)
     free(base_name);
 }
 
-static int cmd_create_multi(const char *arcname, int method, int enc_method,
+static int build_legacy_blocks_mbuf(MBuf *b, const u32 *blockvol,
+                                    const U64 *blockoff, u32 n)
+{
+    u32 i;
+    for (i = 0; i < n; i++) {
+        U64 idx;
+        int n0, noff;
+        u32 h;
+        idx.lo = blockvol[i];
+        idx.hi = 0;
+        n0 = u64_be_width(idx);
+        noff = u64_be_width(blockoff[i]);
+        if (n0 > 4 || noff > 8) return 0;
+        h = (u32)((n0 - 1) | ((noff - 1) << 2));
+        mb_putc(b, (int)h);
+        mb_put_be(b, idx, n0);
+        mb_put_be(b, blockoff[i], noff);
+    }
+    return 1;
+}
+
+static int build_legacy_frags_mbuf(MBuf *b, const RkFile *files, u32 n)
+{
+    u32 i;
+    for (i = 0; i < n; i++) {
+        U64 idx, sz;
+        int n0, n16, n24, n4;
+        u32 h1, h2;
+        idx.lo = i;
+        idx.hi = 0;
+        sz = files[i].size;
+        n0 = u64_be_width(idx);
+        n16 = u64_be_width(sz);
+        n24 = n16;
+        n4 = u64_be_width(idx);
+        if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4) return 0;
+        h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
+        h2 = (u32)(n4 - 1);
+        mb_putc(b, (int)h1);
+        mb_put_be(b, idx, n0);
+        mb_put_be(b, sz, n16);
+        mb_put_be(b, sz, n24);
+        mb_putc(b, (int)h2);
+        mb_put_be(b, idx, n4);
+        mb_putc(b, 0);
+        mb_putc(b, (int)((files[i].crc >> 24) & 0xFFu));
+        mb_putc(b, (int)((files[i].crc >> 16) & 0xFFu));
+        mb_putc(b, (int)((files[i].crc >> 8) & 0xFFu));
+        mb_putc(b, (int)(files[i].crc & 0xFFu));
+    }
+    return 1;
+}
+
+static int build_legacy_files_mbuf(MBuf *b, const RkFile *files, u32 n)
+{
+    u32 i;
+    for (i = 0; i < n; i++) {
+        int nsz = u64_be_width(files[i].size);
+        size_t k;
+        if (nsz > 8) return 0;
+        for (k = 0; files[i].name[k]; k++) mb_putc(b, files[i].name[k] & 0xFF);
+        mb_putc(b, 0);
+        mb_putc(b, (int)((nsz - 1) & 7));
+        mb_put_be(b, files[i].size, nsz);
+        mb_putmem(b, files[i].t4, 4);
+        mb_putmem(b, files[i].t4, 4);
+        mb_putmem(b, "\0\0\0\0", 4);
+        mb_putc(b, (int)(files[i].attr & 0xFFu));
+    }
+    return 1;
+}
+
+static int cmd_create_multi(const char *arcname, const char *sfx_template,
+                            int method, int enc_method,
                             const char *password, int password_utf8,
-                            int nfiles, char **names, u32 volume_size)
+                            int nfiles, char **names, u32 volume_size,
+                            int legacy)
 {
     RkVolWriter vw;
     RkFile *files = 0;
@@ -922,6 +1506,7 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
     mb_init(&bblk);
     mb_init(&bfrag);
     mb_init(&bfile);
+    if (legacy) cd_flags = 0;
 
     if (enc_method) {
         if (!password) {
@@ -933,18 +1518,26 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
             fprintf(stderr, "rkarc: unsupported encryption method\n");
             return 1;
         }
-        rk_random_bytes(salt, (u32)keylen);
-        if (password_utf8)
-            rk_kdf_salted_utf8(enc_method, password, salt, (u32)keylen, key);
-        else
-            rk_kdf_salted(enc_method, password, salt, (u32)keylen, key);
+        if (legacy) {
+            if (password_utf8)
+                rk_kdf_legacy_utf8(enc_method, password, key);
+            else
+                rk_kdf_legacy(enc_method, password, key);
+            body_len = 89u;
+        } else {
+            rk_random_bytes(salt, (u32)keylen);
+            if (password_utf8)
+                rk_kdf_salted_utf8(enc_method, password, salt, (u32)keylen, key);
+            else
+                rk_kdf_salted(enc_method, password, salt, (u32)keylen, key);
+            body_len = (u32)(68 + 1 + keylen + 20);
+        }
         rk_verifier(key, (u32)keylen, verifier);
         if (!rk_block_setkey(&cipher, enc_method, key, (u32)keylen)) {
             fprintf(stderr, "rkarc: cannot initialize cipher\n");
             return 1;
         }
         do_enc = 1;
-        body_len = (u32)(68 + 1 + keylen + 20);
         cd_flags |= 1u;
     }
 
@@ -1018,6 +1611,8 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
     }
 
     vw.arcname = arcname;
+    vw.sfx_template = sfx_template;
+    vw.is_sfx = sfx_template != 0;
     vw.volume_size = volume_size;
     if (!vw_open_volume(&vw)) {
         fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
@@ -1047,7 +1642,7 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
         crc_init(&crc);
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
-        payload = make_block_payload(method, raw, fsz, &plen);
+        payload = make_block_payload(legacy ? 0 : method, raw, fsz, &plen);
         free(raw);
         if (!payload) {
             fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n",
@@ -1072,7 +1667,7 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
             goto done;
         }
         blockvol[i] = vw.index;
-        blockoff[i].lo = (u32)ftell(vw.f);
+        blockoff[i].lo = (u32)(ftell(vw.f) - (long)vw.base.lo);
         blockoff[i].hi = 0;
         if (!vw_write_stream(&vw, payload, plen,
                              do_enc ? 0xB0u : 0xA0u, do_enc)) {
@@ -1083,6 +1678,14 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
         payloads[i] = 0;
     }
 
+    if (legacy) {
+        if (!build_legacy_blocks_mbuf(&bblk, blockvol, blockoff, (u32)nfiles) ||
+            !build_legacy_frags_mbuf(&bfrag, files, (u32)nfiles) ||
+            !build_legacy_files_mbuf(&bfile, files, (u32)nfiles)) {
+            fprintf(stderr, "rkarc: metadata too large\n");
+            goto done;
+        }
+    } else {
     for (i = 0; i < (u32)nfiles; i++) mb_var32(&bblk, blockvol[i]);
     for (i = 0; i < (u32)nfiles; i++) mb_var64(&bblk, blockoff[i]);
 
@@ -1109,18 +1712,22 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
     for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfile, files[i].attr);
     for (i = 0; i < (u32)nfiles; i++) mb_putmem(&bfile, files[i].t4, 4);
     for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfile, files[i].size);
+    }
 
-    if (!vw_write_section(&vw, &bblk, 0xC2, do_enc, &cipher,
+    if (!vw_write_section(&vw, &bblk, legacy ? 0xA2 : 0xC2,
+                          do_enc, &cipher, legacy,
                           &blocks_vol, &off_blocks)) {
         fprintf(stderr, "rkarc: write error\n");
         goto done;
     }
-    if (!vw_write_section(&vw, &bfrag, 0xC4, do_enc, &cipher,
+    if (!vw_write_section(&vw, &bfrag, legacy ? 0xA4 : 0xC4,
+                          do_enc, &cipher, legacy,
                           &frags_vol, &off_frags)) {
         fprintf(stderr, "rkarc: write error\n");
         goto done;
     }
-    if (!vw_write_section(&vw, &bfile, 0xC6, do_enc, &cipher,
+    if (!vw_write_section(&vw, &bfile, legacy ? 0xA6 : 0xC6,
+                          do_enc, &cipher, legacy,
                           &files_vol, &off_files)) {
         fprintf(stderr, "rkarc: write error\n");
         goto done;
@@ -1139,8 +1746,8 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
     fput32le(vw.f, body_len);
     fput16le(vw.f, nowdate);
     fput16le(vw.f, nowtime);
-    fput16le(vw.f, 0x0301);
-    fput16le(vw.f, 0x0300);
+    fput16le(vw.f, legacy ? 0x0101 : 0x0301);
+    fput16le(vw.f, legacy ? 0x0100 : 0x0300);
     fput32le(vw.f, (u32)nfiles);
     fput32le(vw.f, files_vol);
     fput64le(vw.f, off_files);
@@ -1152,8 +1759,12 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
     fput64le(vw.f, off_blocks);
     fput32le(vw.f, cd_flags);
     if (do_enc) {
-        fputc((int)(0x80u | (u32)enc_method), vw.f);
-        if (fwrite(salt, 1, (size_t)keylen, vw.f) != (size_t)keylen) goto done;
+        if (legacy) {
+            fputc(enc_method, vw.f);
+        } else {
+            fputc((int)(0x80u | (u32)enc_method), vw.f);
+            if (fwrite(salt, 1, (size_t)keylen, vw.f) != (size_t)keylen) goto done;
+        }
         if (fwrite(verifier, 1, 20, vw.f) != 20) goto done;
     }
     cd_size_pos.lo = (u32)ftell(vw.f);
@@ -1165,14 +1776,38 @@ static int cmd_create_multi(const char *arcname, int method, int enc_method,
         goto done;
     }
     {
-        char *tmp = rk_temp_volume_name(arcname, vw.index - 1u);
-        remove(arcname);
-        if (rename(tmp, arcname) != 0) {
-            fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
+        u32 total_vols = vw.index;
+        u32 last_idx = total_vols - 1u;
+        if (vw.is_sfx) {
+            char *tmp0 = rk_temp_volume_name(arcname, 0u);
+            remove(arcname);
+            if (rename(tmp0, arcname) != 0) {
+                fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
+                free(tmp0);
+                goto done;
+            }
+            free(tmp0);
+            if (last_idx > 0u) {
+                char *tmpf = rk_temp_volume_name(arcname, last_idx);
+                char *finalr = rk_replace_ext(arcname, ".rk");
+                remove(finalr);
+                if (rename(tmpf, finalr) != 0) {
+                    fprintf(stderr, "rkarc: cannot create '%s'\n", finalr);
+                    free(tmpf); free(finalr);
+                    goto done;
+                }
+                free(tmpf); free(finalr);
+            }
+        } else {
+            char *tmp = rk_temp_volume_name(arcname, last_idx);
+            remove(arcname);
+            if (rename(tmp, arcname) != 0) {
+                fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
+                free(tmp);
+                goto done;
+            }
             free(tmp);
-            goto done;
         }
-        free(tmp);
     }
     rk_cleanup_stale_volumes(arcname, vw.index);
     ok = 1;
@@ -1199,7 +1834,7 @@ done:
 
 static int cmd_create(const char *arcname, const char *sfx_template, int method,
                       int enc_method, const char *password, int password_utf8,
-                      int nfiles, char **names, u32 volume_size)
+                      int nfiles, char **names, u32 volume_size, int legacy)
 {
     FILE *out;
     RkFile *files;
@@ -1222,17 +1857,22 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     u32 body_len = 68;
     u32 cd_flags = 0x100;
 
+    if (legacy && method != 0) {
+        fprintf(stderr, "rkarc: legacy archive creation supports stored data only\n");
+        return 1;
+    }
     if (volume_size > 0 && nfiles > 0) {
         if (volume_size < 256u) {
             fprintf(stderr, "rkarc: volume size must be at least 256 bytes\n");
             return 1;
         }
-        if (sfx_template) {
-            fprintf(stderr, "rkarc: multi-volume SFX creation is not supported\n");
-            return 1;
-        }
-        return cmd_create_multi(arcname, method, enc_method, password,
-                                password_utf8, nfiles, names, volume_size);
+        return cmd_create_multi(arcname, sfx_template, method, enc_method,
+                                password, password_utf8, nfiles, names,
+                                volume_size, legacy);
+    }
+    if (legacy) {
+        return cmd_create_legacy(arcname, sfx_template, method, enc_method,
+                                 password, password_utf8, nfiles, names);
     }
     if (enc_method) {
         if (!password) {
@@ -1617,22 +2257,47 @@ static int rk_volume_validate(RkVolume *v, u32 expect_index)
 
 static char *rk_volume_name(const char *arcname, u32 idx, u32 nvols)
 {
-    size_t len, i, base_len;
-    char *s;
     char suffix[32];
     if (idx + 1u == nvols) return xstrdup(arcname);
-    len = strlen(arcname);
-    base_len = len;
-    for (i = len; i > 0; i--) {
-        char c = arcname[i - 1u];
-        if (c == '.') { base_len = i - 1u; break; }
-        if (c == '\\' || c == '/') break;
-    }
     sprintf(suffix, ".k%02u", idx);
-    s = (char*)xmalloc(base_len + strlen(suffix) + 1u);
-    memcpy(s, arcname, base_len);
-    strcpy(s + base_len, suffix);
-    return s;
+    return rk_replace_ext(arcname, suffix);
+}
+
+static char *rk_sfx_final_volume(const char *arcname)
+{
+    size_t n = strlen(arcname);
+    const char *ext = 0;
+    char *cand;
+    FILE *f;
+    long sz;
+    u8 foot[46];
+    if (n >= 4u && (arcname[n - 4u] == '.')) {
+        const char *p = arcname + n - 4u;
+        if ((p[1] == 'e' || p[1] == 'E') && (p[2] == 'x' || p[2] == 'X') &&
+            (p[3] == 'e' || p[3] == 'E'))
+            ext = ".exe";
+    }
+    if (!ext && n >= 4u && arcname[n - 4u] == '.') {
+        const char *p = arcname + n - 4u;
+        if ((p[1] == 's' || p[1] == 'S') && (p[2] == 'f' || p[2] == 'F') &&
+            (p[3] == 'x' || p[3] == 'X'))
+            ext = ".sfx";
+    }
+    if (!ext) return 0;
+    cand = rk_replace_ext(arcname, ".rk");
+    f = fopen(cand, "rb");
+    if (!f) { free(cand); return 0; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); free(cand); return 0; }
+    sz = ftell(f);
+    if (sz < 59 || fseek(f, sz - 46, SEEK_SET) != 0 ||
+        fread(foot, 1, 46, f) != 46 || foot[0] != 0xAC ||
+        get32le(foot + 13) == 0) {
+        fclose(f);
+        free(cand);
+        return 0;
+    }
+    fclose(f);
+    return cand;
 }
 
 static void rk_free_volumes(RkVolSet *vs)
@@ -1680,6 +2345,16 @@ static int rk_load_volumes(const char *arcname, RkVolSet *vs)
         u8 *d = read_whole_file(nm, &vlen);
         RkVolume vv;
         free(nm);
+        if (!d && i == 0) {
+            char *alt = rk_replace_ext(arcname, ".exe");
+            d = read_whole_file(alt, &vlen);
+            free(alt);
+            if (!d) {
+                alt = rk_replace_ext(arcname, ".sfx");
+                d = read_whole_file(alt, &vlen);
+                free(alt);
+            }
+        }
         if (!d) {
             rk_free_volumes(vs);
             return 0;
@@ -1714,6 +2389,21 @@ static int rk_collect_block_stream(const RkVolSet *vs, u32 volidx, U64 off,
     if (off.hi != 0 || off.lo > v->len - v->base.lo) return 0;
     pos = v->base.lo + off.lo;
     mb_init(&mb);
+    /* In multi-volume SFX archives the first executable volume can contain
+     * only the stub/header/footer; its block record still uses volume 0 /
+     * offset 13 while the actual first frame begins in the next volume. */
+    while (first && volidx + 1u < vs->nvols && pos >= v->len - 46u) {
+        RkVolume *nv = &vs->vols[volidx + 1u];
+        u32 npos = nv->base.lo + 13u;
+        if (npos < nv->len - 46u &&
+            (nv->data[npos] == 0xA0u || nv->data[npos] == 0xB0u)) {
+            volidx++;
+            v = nv;
+            pos = npos;
+        } else {
+            break;
+        }
+    }
     for (;;) {
         u32 fstart = v->len - 46u;
         u32 len;
@@ -2260,9 +2950,14 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
     int salted = 0;
     u8 *secbuf = 0;
     int lr;
+    char *resolved_name = 0;
+    const char *load_name = arcname;
 
     memset(&vs, 0, sizeof(vs));
-    lr = rk_load_volumes(arcname, &vs);
+    resolved_name = rk_sfx_final_volume(arcname);
+    if (resolved_name) load_name = resolved_name;
+    lr = rk_load_volumes(load_name, &vs);
+    free(resolved_name);
     if (lr < 0) {
         fprintf(stderr, "rkarc: cannot read '%s'\n", arcname);
         return 1;
@@ -2949,10 +3644,11 @@ static void usage(void)
     fprintf(stderr,
         "WinRK archive tool (rkarc)\n"
         "Usage:\n"
-        "  rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <bytes>] <archive.rk> [<file>...]\n"
-        "                                        create a WinRK v2 archive\n");
+        "  rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <bytes>] [--legacy] <archive.rk> [<file>...]\n"
+        "                                        create a WinRK archive (modern v2 by default;\n"
+        "                                        --legacy writes WinRK 1.14 format)\n");
     fprintf(stderr,
-        "  rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> [<file>...]\n"
+        "  rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] [-v <bytes>] [--legacy] <out.exe> <stub.exe> [<file>...]\n"
         "                                        create a self-extracting archive\n");
     fprintf(stderr,
         "  rkarc extract [-p <password>] <archive.rk> [dir]\n"
@@ -2967,12 +3663,14 @@ static void usage(void)
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
     fprintf(stderr,
         "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
-        "         -m/--method <method>, -v/--volume-size <bytes>[k|m];\n"
+        "         -m/--method <method>, -v/--volume-size <bytes>[k|m],\n"
+        "         --legacy (WinRK 1.14 container, stored blocks);\n"
         "         attached forms (-pPW, --password=PW) work too\n"
         "Password sources: -p/--password <pw>, --password-utf8 <pw>,\n"
         "         --password-env <var>, --password-env-utf8 <var>,\n"
         "         --password-file <file>, --password-file-utf8 <file>,\n"
-        "         --password-stdin, --password-stdin-utf8, --password-prompt\n"
+        "        --password-stdin, --password-stdin-utf8, --password-prompt\n");
+    fprintf(stderr,
         "         (password files auto-detect UTF-8/UTF-16 BOMs)\n");
 }
 
@@ -2987,6 +3685,7 @@ int main(int argc, char **argv)
         int method = 0;
         int enc_method = 0;
         u32 volume_size = 0;
+        int legacy = 0;
         const char *password = 0;
         char *password_owned = 0;
         int password_utf8 = 0;
@@ -2999,6 +3698,21 @@ int main(int argc, char **argv)
                                 &password_utf8);
             if (r < 0) return 1;
             if (r > 0) continue;
+            if (!strcmp(a, "--legacy")) { legacy = 1; argi++; continue; }
+            r = opt_take_long(argc, argv, &argi, "--format", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option '%s' requires an argument\n", a); return 1; }
+            if (r > 0) {
+                if (!strcmp(val, "legacy") || !strcmp(val, "1.14") ||
+                    !strcmp(val, "winrk114"))
+                    legacy = 1;
+                else if (!strcmp(val, "modern") || !strcmp(val, "v2"))
+                    legacy = 0;
+                else {
+                    fprintf(stderr, "rkarc: unknown format '%s'\n", val);
+                    return 1;
+                }
+                continue;
+            }
             r = opt_take(argc, argv, &argi, "-v", "--volume-size", &val);
             if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
             if (r > 0) {
@@ -3035,7 +3749,7 @@ int main(int argc, char **argv)
         {
             int rc = cmd_create(argv[argi], 0, method, enc_method, password,
                                 password_utf8, argc - argi - 1,
-                                argv + argi + 1, volume_size);
+                                argv + argi + 1, volume_size, legacy);
             free(password_owned);
             return rc;
         }
@@ -3044,6 +3758,8 @@ int main(int argc, char **argv)
         int argi = 2;
         int method = 0;
         int enc_method = 0;
+        u32 volume_size = 0;
+        int legacy = 0;
         const char *password = 0;
         char *password_owned = 0;
         int password_utf8 = 0;
@@ -3056,6 +3772,30 @@ int main(int argc, char **argv)
                                 &password_utf8);
             if (r < 0) return 1;
             if (r > 0) continue;
+            if (!strcmp(a, "--legacy")) { legacy = 1; argi++; continue; }
+            r = opt_take_long(argc, argv, &argi, "--format", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option '%s' requires an argument\n", a); return 1; }
+            if (r > 0) {
+                if (!strcmp(val, "legacy") || !strcmp(val, "1.14") ||
+                    !strcmp(val, "winrk114"))
+                    legacy = 1;
+                else if (!strcmp(val, "modern") || !strcmp(val, "v2"))
+                    legacy = 0;
+                else {
+                    fprintf(stderr, "rkarc: unknown format '%s'\n", val);
+                    return 1;
+                }
+                continue;
+            }
+            r = opt_take(argc, argv, &argi, "-v", "--volume-size", &val);
+            if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
+            if (r > 0) {
+                if (!parse_volume_size(val, &volume_size)) {
+                    fprintf(stderr, "rkarc: invalid volume size '%s'\n", val);
+                    return 1;
+                }
+                continue;
+            }
             r = opt_take(argc, argv, &argi, "-m", "--method", &val);
             if (r < 0) { fprintf(stderr, "rkarc: option requires an argument\n"); return 1; }
             if (r > 0) {
@@ -3083,7 +3823,7 @@ int main(int argc, char **argv)
         {
             int rc = cmd_create(argv[argi], argv[argi + 1], method, enc_method,
                                 password, password_utf8, argc - argi - 2,
-                                argv + argi + 2, 0);
+                                argv + argi + 2, volume_size, legacy);
             free(password_owned);
             return rc;
         }
