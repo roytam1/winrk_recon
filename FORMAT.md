@@ -400,13 +400,15 @@ contains method `5` and a `u32` memory parameter.
 ### PPMdJ + text handler (method 14, outer block 2/3/4)
 
 PPMdJ is an adaptive PPM-style symbol model (context orders up to the order
-stored in the compact header) with range coding and exclusion. For text
-profiles it is wrapped by the WinRK text handler. The wrapper stores fragment
-metadata, optional side-channel formatting streams, and the main PPMdJ
-arithmetic stream. External `.rkdict` dictionaries and custom charsets are
-supported; dictionary lookup checks the explicit directory set by
-`ppmd_text_set_dict_dir`, `RKARC_DICT_DIR`, the current directory, and the
-executable directory.
+stored in the compact header) with range coding and exclusion. Its compressed
+stream ends with WinRK's end-of-stream escape symbol (encoded as an escape at
+the root context) before the arithmetic coder flush, so both `rkarc` and the
+original WinRK decoder terminate cleanly. For text profiles it is wrapped by
+the WinRK text handler. The wrapper stores fragment metadata, optional
+side-channel formatting streams, and the main PPMdJ arithmetic stream.
+External `.rkdict` dictionaries and custom charsets are supported; dictionary
+lookup checks the explicit directory set by `ppmd_text_set_dict_dir`,
+`RKARC_DICT_DIR`, the current directory, and the executable directory.
 
 ### Legacy WinRK 1.14 codecs and container (read support)
 

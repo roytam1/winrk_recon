@@ -2901,7 +2901,7 @@ static void prob_adjust_see(Ppm *s, u32 slot)
     m[slot + 3] = (u8)(6u << m[slot + 2]);
 }
 
-static int enc_list_select(Ppm *s, u32 ctx, u8 sym, PpmEnc *e)
+static int enc_list_select(Ppm *s, u32 ctx, int sym, PpmEnc *e)
 {
     u8 *m = s->M;
     u32 rec0 = r32(AT(s, ctx) + 4);
@@ -2963,7 +2963,7 @@ static int enc_list_select(Ppm *s, u32 ctx, u8 sym, PpmEnc *e)
     }
 }
 
-static int enc_single_select(Ppm *s, u32 ctx, u8 sym, PpmEnc *e)
+static int enc_single_select(Ppm *s, u32 ctx, int sym, PpmEnc *e)
 {
     u8 *m = s->M;
     u8 *pctx = AT(s, ctx);
@@ -3000,7 +3000,7 @@ static int enc_single_select(Ppm *s, u32 ctx, u8 sym, PpmEnc *e)
     return 0;
 }
 
-static int enc_special_select(Ppm *s, u32 ctx, u8 sym, PpmEnc *e)
+static int enc_special_select(Ppm *s, u32 ctx, int sym, PpmEnc *e)
 {
     u8 *m = s->M;
     u32 slot = prob_slot(s, ctx);
@@ -3114,6 +3114,35 @@ static int enc_byte(Ppm *s, PpmEnc *e, u8 sym)
         }
     }
     return 1;
+}
+
+/* Encode the PPMdJ end-of-stream escape (symbol -1 in WinRK's PPMdJ
+ * compressor).  The root context contains the uniform alphabet, so escaping
+ * at the root costs the 1-symbol escape interval and lets WinRK's decoder
+ * drain the stream to its real EOF state instead of reading past the end. */
+static int enc_eof(Ppm *s, PpmEnc *e)
+{
+    u8 *m = s->M;
+    u32 ctx = s->root;
+    int sel;
+    if (AT(s, ctx)[0])
+        sel = enc_list_select(s, ctx, -1, e);
+    else
+        sel = enc_single_select(s, ctx, -1, e);
+    if (sel < 0) return 0;
+    while (sel == 0) {
+        u32 next;
+        if (r32(AT(s, ctx) + 8) == 0) return 1;
+        do {
+            w32(m + 1044, r32(m + 1044) + 1u);
+            next = r32(AT(s, ctx) + 8);
+            if (!next) return 1;
+            ctx = next;
+        } while (AT(s, ctx)[0] == m[1312]);
+        sel = enc_special_select(s, ctx, -1, e);
+        if (sel < 0) return 0;
+    }
+    return 0;
 }
 
 typedef struct {
@@ -3369,9 +3398,10 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
     for (i = 0; i < inlen; ++i) {
         if (!enc_text_put(&et, &st, &enc, in[i])) goto fail_state;
     }
-    /* WinRK's text compressors flush any trailing word with a newline;
-       the caller's outlen determines how many output bytes are consumed. */
+    /* WinRK's text compressors flush any trailing word with a newline and
+       then terminate the PPMd stream with an EOF escape. */
     if (!enc_text_put(&et, &st, &enc, 10u)) goto fail_state;
+    if (!enc_eof(&st, &enc)) goto fail_state;
     enc_flush(&enc);
     ppmd_free(&st);
     if (enc.fail || !enc.buf || enc.len > 0xFFFFFFFFu - 64u) {

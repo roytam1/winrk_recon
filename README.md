@@ -133,8 +133,5 @@ rkarc extract setup.exe out
 * Limitations: multi-volume archives and codecs/handlers not used by the
   standard WinRK profiles (BZip2/ZIP and other legacy external handlers) are
   not implemented. Legacy archive extraction is supported; archive creation
-  continues to use the modern WinRK v2 container and codecs. Some original
-  WinRK builds report a PPMdJ end-of-stream error when reading `rkarc`-created
-  method 14 archives even though the extracted bytes are correct; creation of
-  non-text methods is unaffected.
+  continues to use the modern WinRK v2 container and codecs.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).
