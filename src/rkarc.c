@@ -55,6 +55,7 @@ extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
 #include "rolzlegdec.h"
 #include "rolzlegenc.h"
 #include "bslegdec.h"
+#include "bslegenc.h"
 #include "ppmdlegdec.h"
 #include "rkcrypt.h"
 
@@ -590,6 +591,10 @@ static int write_section(FILE *out, u8 marker, const MBuf *raw,
     return 1;
 }
 
+#define RK_METHOD_LEGACY_ROLZ   100
+#define RK_METHOD_LEGACY_BSLSB  101
+#define RK_METHOD_LEGACY_BSMSB  102
+
 static int u64_be_width(U64 v)
 {
     int n = 1;
@@ -614,6 +619,59 @@ static void mb_put_be(MBuf *b, U64 v, int n)
         else byte = (v.lo >> (i * 8)) & 0xFFu;
         mb_putc(b, (int)byte);
     }
+}
+
+static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
+                                     u32 *outlen)
+{
+    u8 *p;
+    u8 *stream;
+    u32 clen = 0;
+    *outlen = 0;
+    if (method == 0 || fsz == 0u) {
+        p = (u8*)xmalloc((size_t)fsz + 2u);
+        p[0] = 0;
+        p[1] = 0;
+        if (fsz) memcpy(p + 2, raw, fsz);
+        *outlen = fsz + 2u;
+        return p;
+    }
+    if (method == RK_METHOD_LEGACY_ROLZ) {
+        unsigned int sl = 0;
+        stream = rolzleg_compress_literals(raw, fsz, 0x200000u, &sl);
+        if (!stream) return 0;
+        clen = (u32)sl;
+        p = (u8*)xmalloc((size_t)clen + 7u);
+        p[0] = 1;
+        p[1] = 0;
+        p[2] = 0;
+        p[3] = 0;
+        p[4] = 0;
+        p[5] = 0x20;
+        p[6] = 0;
+        memcpy(p + 7, stream, clen);
+        *outlen = clen + 7u;
+        free(stream);
+        return p;
+    }
+    if (method == RK_METHOD_LEGACY_BSLSB ||
+        method == RK_METHOD_LEGACY_BSMSB) {
+        unsigned int sl = 0;
+        stream = bsleg_compress(raw, fsz, 20,
+                                method == RK_METHOD_LEGACY_BSLSB, &sl);
+        if (!stream) return 0;
+        clen = (u32)sl;
+        p = (u8*)xmalloc((size_t)clen + 4u);
+        p[0] = 1;
+        p[1] = 0;
+        p[2] = (method == RK_METHOD_LEGACY_BSLSB) ? 3u : 4u;
+        p[3] = 20;
+        memcpy(p + 4, stream, clen);
+        *outlen = clen + 4u;
+        free(stream);
+        return p;
+    }
+    return 0;
 }
 
 static int write_section_legacy(FILE *out, u8 plain_marker, const MBuf *raw,
@@ -670,10 +728,15 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     u32 cd_flags = 0;
 
     memset(&cipher, 0, sizeof(cipher));
-    if (method != 0) {
-        fprintf(stderr, "rkarc: legacy archive creation supports stored data only\n");
+    if (method != 0 && method != RK_METHOD_LEGACY_ROLZ &&
+        method != RK_METHOD_LEGACY_BSLSB &&
+        method != RK_METHOD_LEGACY_BSMSB) {
+        fprintf(stderr, "rkarc: unsupported legacy compression method\n");
         return 1;
     }
+    if (method == RK_METHOD_LEGACY_ROLZ) cd_flags |= 4u;
+    else if (method == RK_METHOD_LEGACY_BSLSB ||
+             method == RK_METHOD_LEGACY_BSMSB) cd_flags |= 0x40u;
     if (enc_method) {
         if (!password) {
             fprintf(stderr, "rkarc: --encrypt requires --password\n");
@@ -802,7 +865,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     fput32le(out, 0xDABBAD00u);
     fput32le(out, 4);
 
-    /* one stored data block per file */
+    /* one data block per file */
     for (i = 0; i < (u32)nfiles; i++) {
         FILE *in;
         RkCrc crc;
@@ -831,18 +894,14 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
 
-        plen = fsz + 2u;
-        if (plen < fsz) {
-            free(raw);
+        payload = make_legacy_block_payload(method, raw, fsz, &plen);
+        free(raw);
+        if (!payload) {
             fclose(out);
-            fprintf(stderr, "rkarc: file too large: '%s'\n", names[i]);
+            fprintf(stderr, "rkarc: legacy compression failed for '%s'\n",
+                    names[i]);
             goto done;
         }
-        payload = (u8*)xmalloc(plen);
-        payload[0] = 0;
-        payload[1] = 0;
-        if (fsz) memcpy(payload + 2, raw, fsz);
-        free(raw);
         if (do_enc) {
             u32 elen = 0;
             u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
@@ -1025,6 +1084,12 @@ done:
 static int parse_method(const char *s)
 {
     if (!strcmp(s, "store") || !strcmp(s, "stored") || !strcmp(s, "0")) return 0;
+    if (!strcmp(s, "rolz") || !strcmp(s, "legacy-rolz") ||
+        !strcmp(s, "legacy_rolz")) return RK_METHOD_LEGACY_ROLZ;
+    if (!strcmp(s, "bitstream-lsb") || !strcmp(s, "bitstream_lsb") ||
+        !strcmp(s, "bslsb") || !strcmp(s, "3")) return RK_METHOD_LEGACY_BSLSB;
+    if (!strcmp(s, "bitstream-msb") || !strcmp(s, "bitstream_msb") ||
+        !strcmp(s, "bsmsb") || !strcmp(s, "4")) return RK_METHOD_LEGACY_BSMSB;
     if (!strcmp(s, "pwcm") || !strcmp(s, "5")) return 5;
     if (!strcmp(s, "fpw1") || !strcmp(s, "6")) return 6;
     if (!strcmp(s, "fpw2") || !strcmp(s, "7")) return 7;
@@ -1506,7 +1571,12 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     mb_init(&bblk);
     mb_init(&bfrag);
     mb_init(&bfile);
-    if (legacy) cd_flags = 0;
+    if (legacy) {
+        cd_flags = 0;
+        if (method == RK_METHOD_LEGACY_ROLZ) cd_flags |= 4u;
+        else if (method == RK_METHOD_LEGACY_BSLSB ||
+                 method == RK_METHOD_LEGACY_BSMSB) cd_flags |= 0x40u;
+    }
 
     if (enc_method) {
         if (!password) {
@@ -1642,7 +1712,10 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         crc_init(&crc);
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
-        payload = make_block_payload(legacy ? 0 : method, raw, fsz, &plen);
+        if (legacy)
+            payload = make_legacy_block_payload(method, raw, fsz, &plen);
+        else
+            payload = make_block_payload(method, raw, fsz, &plen);
         free(raw);
         if (!payload) {
             fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n",
@@ -1857,8 +1930,15 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     u32 body_len = 68;
     u32 cd_flags = 0x100;
 
-    if (legacy && method != 0) {
-        fprintf(stderr, "rkarc: legacy archive creation supports stored data only\n");
+    if (legacy) {
+        if (method != 0 && method != RK_METHOD_LEGACY_ROLZ &&
+            method != RK_METHOD_LEGACY_BSLSB &&
+            method != RK_METHOD_LEGACY_BSMSB) {
+            fprintf(stderr, "rkarc: unsupported legacy compression method\n");
+            return 1;
+        }
+    } else if (method >= RK_METHOD_LEGACY_ROLZ) {
+        fprintf(stderr, "rkarc: legacy compression methods require --legacy\n");
         return 1;
     }
     if (volume_size > 0 && nfiles > 0) {
@@ -2263,40 +2343,44 @@ static char *rk_volume_name(const char *arcname, u32 idx, u32 nvols)
     return rk_replace_ext(arcname, suffix);
 }
 
-static char *rk_sfx_final_volume(const char *arcname)
+static int rk_file_footer_index(const char *path, u32 *idx_out)
 {
-    size_t n = strlen(arcname);
-    const char *ext = 0;
-    char *cand;
-    FILE *f;
-    long sz;
+    FILE *f = fopen(path, "rb");
     u8 foot[46];
-    if (n >= 4u && (arcname[n - 4u] == '.')) {
-        const char *p = arcname + n - 4u;
-        if ((p[1] == 'e' || p[1] == 'E') && (p[2] == 'x' || p[2] == 'X') &&
-            (p[3] == 'e' || p[3] == 'E'))
-            ext = ".exe";
-    }
-    if (!ext && n >= 4u && arcname[n - 4u] == '.') {
-        const char *p = arcname + n - 4u;
-        if ((p[1] == 's' || p[1] == 'S') && (p[2] == 'f' || p[2] == 'F') &&
-            (p[3] == 'x' || p[3] == 'X'))
-            ext = ".sfx";
-    }
-    if (!ext) return 0;
-    cand = rk_replace_ext(arcname, ".rk");
-    f = fopen(cand, "rb");
-    if (!f) { free(cand); return 0; }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); free(cand); return 0; }
+    long sz;
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
     sz = ftell(f);
     if (sz < 59 || fseek(f, sz - 46, SEEK_SET) != 0 ||
         fread(foot, 1, 46, f) != 46 || foot[0] != 0xAC ||
-        get32le(foot + 13) == 0) {
+        get32le(foot + 1) != 32u || foot[37] != 32u) {
         fclose(f);
-        free(cand);
         return 0;
     }
     fclose(f);
+    *idx_out = get32le(foot + 13);
+    return 1;
+}
+
+static char *rk_sfx_final_volume(const char *arcname)
+{
+    size_t n = strlen(arcname);
+    char *cand;
+    u32 arc_idx = 0, cand_idx = 0;
+    if (n >= 3u &&
+        arcname[n - 3u] == '.' &&
+        (arcname[n - 2u] == 'r' || arcname[n - 2u] == 'R') &&
+        (arcname[n - 1u] == 'k' || arcname[n - 1u] == 'K'))
+        return 0;
+    /* Any non-.rk SFX name may be volume 0 of a multi-volume archive; the
+     * final .rk sibling carries the last volume index. */
+    if (!rk_file_footer_index(arcname, &arc_idx) || arc_idx != 0u)
+        return 0;
+    cand = rk_replace_ext(arcname, ".rk");
+    if (!rk_file_footer_index(cand, &cand_idx) || cand_idx == 0u) {
+        free(cand);
+        return 0;
+    }
     return cand;
 }
 
@@ -2313,7 +2397,8 @@ static void rk_free_volumes(RkVolSet *vs)
 
 /* Returns 1 on success, 0 for invalid archive/missing volume, -1 if the
  * main archive file itself cannot be read. */
-static int rk_load_volumes(const char *arcname, RkVolSet *vs)
+static int rk_load_volumes(const char *arcname, const char *vol0_hint,
+                           RkVolSet *vs)
 {
     u8 *fin;
     u32 flen = 0;
@@ -2345,6 +2430,8 @@ static int rk_load_volumes(const char *arcname, RkVolSet *vs)
         u8 *d = read_whole_file(nm, &vlen);
         RkVolume vv;
         free(nm);
+        if (!d && i == 0 && vol0_hint)
+            d = read_whole_file(vol0_hint, &vlen);
         if (!d && i == 0) {
             char *alt = rk_replace_ext(arcname, ".exe");
             d = read_whole_file(alt, &vlen);
@@ -2956,7 +3043,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
     memset(&vs, 0, sizeof(vs));
     resolved_name = rk_sfx_final_volume(arcname);
     if (resolved_name) load_name = resolved_name;
-    lr = rk_load_volumes(load_name, &vs);
+    lr = rk_load_volumes(load_name, resolved_name ? arcname : 0, &vs);
     free(resolved_name);
     if (lr < 0) {
         fprintf(stderr, "rkarc: cannot read '%s'\n", arcname);
@@ -3659,6 +3746,7 @@ static void usage(void)
     fprintf(stderr,
         "Methods: store (0, default), pwcm (5), fpw1..fpw4 (6..9),\n"
         "         fast/rolz2 (11), lz77 (12), ppmd/ppmdj (14), rolz3/fast15 (15)\n"
+        "Legacy methods (--legacy): store/0, rolz, bitstream-lsb/3, bitstream-msb/4\n"
         "Ciphers: square (1), rijndael-128/aes (2), rijndael-192 (3),\n"
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
     fprintf(stderr,

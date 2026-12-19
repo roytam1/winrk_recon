@@ -303,13 +303,20 @@ def test_multivolume_sfx():
         rk = Path(td) / "multi.rk"
         out2 = Path(td) / "out_rk"
         ext2 = run(["extract", rk, out2])
+        alt = Path(td) / "multi.bin"
+        alt.write_bytes(arc.read_bytes())
+        out_alt = Path(td) / "out_alt"
+        ext_alt = run(["extract", alt, out_alt])
         ga = find_one(out1, "alpha.bin")
         gb = find_one(out1, "beta.bin")
+        ga_alt = find_one(out_alt, "alpha.bin")
         check(
             res.returncode == 0
             and (Path(td) / "multi.k01").exists()
             and rk.exists()
             and ext1.returncode == 0 and ext2.returncode == 0
+            and ext_alt.returncode == 0
+            and ga_alt is not None and ga_alt.read_bytes() == data_a
             and ga is not None and ga.read_bytes() == data_a
             and gb is not None and gb.read_bytes() == data_b,
             "multi-volume SFX roundtrip",
@@ -371,7 +378,45 @@ def test_legacy_create():
         )
 
         bad_method = run(["create", "--legacy", "-m", "11", t / "bad.rk", text])
-        check(bad_method.returncode != 0, "reject compressed payload for legacy create")
+        check(bad_method.returncode != 0, "reject legacy create with modern method")
+
+        # Legacy compressed payload methods: ROLZ and BitStream LSB/MSB.
+        for method, codec_flags in (("rolz", 4), ("bitstream-lsb", 0x40),
+                                    ("bitstream-msb", 0x40)):
+            marc = t / f"legacy_{method}.rk"
+            res = run(["create", "--legacy", "-m", method, marc,
+                       text, binary, empty])
+            mdata = marc.read_bytes()
+            mcd = mdata.rfind(b"\xcd", 0, len(mdata) - 46)
+            mhdr = mdata[mcd + 5:mcd + 5 + 68] if mcd >= 0 else b""
+            mout = t / f"out_{method}"
+            ext = run(["extract", marc, mout])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and mhdr[4:8] == b"\x01\x01\x00\x01"
+                and int.from_bytes(mhdr[56:60], "little") == codec_flags
+                and same_file(find_one(mout, "alpha.txt"), text)
+                and same_file(find_one(mout, "beta.bin"), binary)
+                and find_one(mout, "empty.bin") is not None,
+                f"legacy compressed method {method}",
+            )
+
+        # Legacy compressed method with encryption and multi-volume split.
+        emarc = t / "legacy_rolz_enc_multi.rk"
+        res = run(
+            ["create", "--legacy", "-m", "rolz", "-v", "600",
+             "-e", "square", "-p", "testpass", emarc, text, binary]
+        )
+        emout = t / "out_legacy_rolz_enc_multi"
+        ext = run(["extract", "-p", "testpass", emarc, emout])
+        check(
+            res.returncode == 0
+            and (t / "legacy_rolz_enc_multi.k00").exists()
+            and ext.returncode == 0
+            and same_file(find_one(emout, "alpha.txt"), text)
+            and same_file(find_one(emout, "beta.bin"), binary),
+            "legacy encrypted multi-volume ROLZ",
+        )
 
         # Legacy unsalted encryption with every cipher.
         for cipher in CIPHERS:

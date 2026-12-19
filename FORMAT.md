@@ -95,7 +95,8 @@ For example `13 2C` (LE `0x2C13`) means 20 MB memory and model order 12.
 - bit 0: compressed fragment descriptors / side-channel streams present
 - bit 1: text decoding behavior
 - bit 2: punctuation/text behavior
-- bit 3: custom charset ranges (not implemented by `rkarc`)
+- bit 3: custom charset ranges present (parsed as ranges and used for
+  custom characters / `.rkdict` dictionary lookup)
 
 For each fragment when bit 0 is set there is a descriptor byte (high bit
 indicates compressed), followed by counts/stream lengths and optional
@@ -503,28 +504,41 @@ verified against samples in `testdata/legacy_*.rk`.
 Legacy creation is enabled with `--legacy` (or `--format legacy`/`winrk114`)
 on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
 
-- File data is stored in outer type `0` blocks (`00 00` + raw bytes) and may
-  be encrypted with the legacy unsalted KDF/ECB zero padding.
+- File data can be stored in outer type `0` blocks (`00 00` + raw bytes),
+  or compressed with the legacy payload methods now supported by
+  `rkarc`: ROLZ (`-m rolz`, method 0), BitStream LSB (`-m bitstream-lsb`/
+  `3`, method 3), and BitStream MSB (`-m bitstream-msb`/`4`, method 4).
+  These use generic outer type `1` blocks with the legacy method headers:
+  ROLZ writes `u8 0`, `u32 model_size = 0x200000`, then the stream from
+  the literal-only legacy ROLZ encoder; BitStream writes `u8 3/4`,
+  `u8 order = 20`, then the adaptive bit-context/match-model stream from
+  `src/bslegenc.c`.  Legacy PPMD/PPMZ payload compression (method 1) is
+  not implemented for creation.  All methods may be encrypted with the
+  legacy unsalted KDF/ECB zero padding.
 - Metadata sections use markers `0xA2`/`0xA4`/`0xA6` (encrypted
   `0xB2`/`0xB4`/`0xB6`) carrying the compact big-endian records above,
   compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` emits the
   literal-token subset of the original ROLZ codec (same arithmetic coder,
   adaptive models and literal tree) at `model_size = 0x200000`; this is
   sufficient for metadata and decodes in both `rkarc` and WinRK 1.14.
-- The CD header uses revision bytes `0x0101`/`0x0100`; flags are `0` for
-  plain stored archives and `1` for encrypted stored archives.  Encrypted CD
+- The CD header uses revision bytes `0x0101`/`0x0100`; codec flags are
+  `0x4` for ROLZ data, `0x40` for BitStream data, `0` for stored data when
+  not encrypted, and bit 0 is added for encryption.  Encrypted CD
   extensions use the unsalted layout (method byte `1..7`, 20-byte verifier,
   `u64` total archive size), not the modern `0x80 | method` salted layout.
-- Stored fragment records write the fragment size in the `field24` slot and
-  the real WinRK CRC-32; the block, fragment and file fields shrink to the
-  minimum big-endian widths needed for the value.
+- Stored and compressed fragment records write the fragment size in the
+  `field24` slot and the real WinRK CRC-32; the block, fragment and file
+  fields shrink to the minimum big-endian widths needed for the value.
 - SFX wrappers and multi-volume splitting (`.k00`, `.k01`, ..., `.rk`;
-  multi-volume SFX using `.exe`, `.k01`, ..., `.rk`) use the same framing
-  and volume rules as modern archives.
+  multi-volume SFX using `<name>`, `<name>.k01`, ..., `<name>.rk`) use the
+  same framing and volume rules as modern archives.  Multi-volume SFX
+  discovery accepts any volume-0 filename whose `.rk` sibling is the final
+  volume.
 
-Legacy payload compression methods `0` (ROLZ), `1` (PPMD/PPMZ), `3`/`4`
-(BitStream LSB/MSB) remain read-only for payloads; `--legacy` creation
-accepts only stored data (`-m store`/`0`, the default).
+Legacy payload compression method `1` (PPMD/PPMZ) remains read-only;
+methods `0`, `3` and `4` can be read and written.  The legacy ROLZ data
+encoder currently emits literal tokens only (valid and interoperable, but
+without match-token optimization).
 
 ## 6. `rkarc` implementation notes
 
@@ -549,6 +563,8 @@ accepts only stored data (`-m store`/`0`, the default).
 - `src/rolzlegenc.c`: literal-only legacy ROLZ encoder used for WinRK 1.14
   metadata sections written by `--legacy`.
 - `src/bslegdec.c`: legacy WinRK 1.14 BitStream LSB/MSB decoders (methods 3/4).
+- `src/bslegenc.c` / `src/bsleg_tables.h`: matching BitStream LSB/MSB
+  encoder for legacy creation.
 - `src/ppmdlegdec.c`: legacy WinRK 1.14 PPMD and PPMZ decoder (method 1).
 - `testdata/`: WinRK-created method samples (`method05.rk` through
   `method14.rk`), legacy samples (`legacy_rolz.rk`, `legacy_ppmd.rk`,
