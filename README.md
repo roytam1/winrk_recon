@@ -36,10 +36,12 @@ rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--leg
 rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--legacy] <out.exe> <stub.exe> [<file>...]
 rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
 rkarc list [-p <password>] <archive.rk|archive.exe>
+rkarc test [-p <password>] <archive.rk|archive.exe>
 ```
 
 Aliases: `c`, `a`, `add` for create; `sfx` for create-sfx; `x`, `unpack`
-for extract; `l`, `t`, `test` for list.
+for extract; `l`/`list` for list; `t`/`test` for integrity verification
+(decompresses all fragments and checks CRCs without writing files).
 
 Options may use `--method`, `--encrypt`/`--cipher`, and `--password`; attached
 forms such as `-ppassword`, `--password=password` and `-eaes256` also work.
@@ -82,6 +84,7 @@ rkarc create -m 11 test.rk hello.txt data.bin
 rkarc create -m 11 -e twofish-256 -p secret enc.rk hello.txt
 rkarc create -v 1m big.rk file1.bin file2.bin
 rkarc list -p secret enc.rk
+rkarc test -p secret enc.rk
 rkarc extract -p secret enc.rk out
 set RK_PASS=secret
 rkarc create -e aes256 --password-env RK_PASS enc.rk hello.txt
@@ -171,8 +174,8 @@ rkarc extract setup.exe out
 * Sample archives for the codecs are in `testdata/` and are verified by
   extracting them and comparing against `testdata/wrtest.bin`,
   `testdata/wrtest.txt`, and `testdata/dicttest.txt`. `tests/test_rkarc.py`
-  also covers encryption, cipher roundtrips, SFX, empty archives and
-  password-source options.
+  also covers encryption, cipher roundtrips, SFX, empty archives, integrity
+  verification (`test`) and password-source options.
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
   Legacy WinRK 1.14 creation supports stored, ROLZ, PPMD/PPMZ and BitStream

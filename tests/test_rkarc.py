@@ -617,6 +617,38 @@ def test_empty_archives():
         )
 
 
+def test_integrity_command():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        payload = b"UNIQUE_INTEGRITY_PAYLOAD_" * 128
+        f = t / "check.bin"
+        f.write_bytes(payload)
+        arc = t / "check.rk"
+        res = run(["create", arc, f])
+        tst = run(["test", arc])
+        check(
+            res.returncode == 0 and tst.returncode == 0 and "OK:" in tst.stdout,
+            "test command verifies archive",
+        )
+        sample = run(["test", TESTDATA / "method14.rk"])
+        check(sample.returncode == 0, "test command verifies compressed archive")
+        earc = t / "check_enc.rk"
+        eres = run(["create", "-e", "square", "-p", "testpass", earc, f])
+        etst = run(["test", "-p", "testpass", earc])
+        check(
+            eres.returncode == 0 and etst.returncode == 0,
+            "test command verifies encrypted archive",
+        )
+        blob = bytearray(arc.read_bytes())
+        pos = blob.find(payload[:32])
+        if pos >= 0:
+            blob[pos] ^= 0xFF
+        bad = t / "bad.rk"
+        bad.write_bytes(blob)
+        badt = run(["test", bad])
+        check(pos >= 0 and badt.returncode != 0, "test command detects corruption")
+
+
 def test_password_sources():
     with tempfile.TemporaryDirectory() as td:
         env_arc = Path(td) / "env.rk"
@@ -731,6 +763,7 @@ def main():
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()
+    test_integrity_command()
     test_password_sources()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0

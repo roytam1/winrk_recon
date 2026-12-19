@@ -3065,8 +3065,8 @@ static int decompress_block(const RkVolSet *vs, RkBlock *blks, u32 nb,
 }
 
 static int cmd_extract_or_list(const char *arcname, const char *dest,
-                               int listonly, const char *password,
-                               int password_utf8)
+                               int listonly, int testonly,
+                               const char *password, int password_utf8)
 {
     RkVolSet vs;
     u8 *arc = 0;
@@ -3393,6 +3393,49 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
         for (i = 0; i < nfiles; i++) {
             printf("%10u  %s\n", files[i].size.lo, files[i].name ? files[i].name : "");
         }
+        ok = 1;
+        goto done;
+    }
+
+    if (testonly) {
+        u32 j;
+        for (j = 0; j < nfrags; j++) {
+            u32 total_blk = 0;
+            u32 k;
+            u8 *blockdata;
+            u32 slice_off = 0;
+            const char *nm = (frags[j].file < nfiles && files[frags[j].file].name)
+                             ? files[frags[j].file].name : (const char*)"file";
+            if (!u64_is_zero(frags[j].size) && (frags[j].size.hi != 0 || frags[j].size.lo > 0x7FFFFFFFu)) {
+                fprintf(stderr, "rkarc: fragment too large\n");
+                goto bad;
+            }
+            for (k = 0; k < nfrags; k++) {
+                if (frags[k].block == frags[j].block && k < j) slice_off += frags[k].size.lo;
+                if (frags[k].block == frags[j].block) total_blk += frags[k].size.lo;
+            }
+            blockdata = (u8*)xmalloc(total_blk ? total_blk : 1);
+            if (!decompress_block(&vs, blks, nblocks, frags[j].block,
+                                  blockdata, total_blk)) {
+                free(blockdata);
+                fprintf(stderr, "rkarc: failed to decompress block %u for '%s'\n",
+                        frags[j].block, nm);
+                goto bad;
+            }
+            {
+                RkCrc crc;
+                crc_init(&crc);
+                crc_update(&crc, blockdata + slice_off, frags[j].size.lo);
+                if (!u64_is_zero(frags[j].size) && frags[j].crc != 0u &&
+                    crc_final(&crc) != frags[j].crc) {
+                    free(blockdata);
+                    fprintf(stderr, "rkarc: CRC mismatch for '%s'\n", nm);
+                    goto bad;
+                }
+            }
+            free(blockdata);
+        }
+        printf("OK: %u file(s), %u fragment(s)\n", nfiles, nfrags);
         ok = 1;
         goto done;
     }
@@ -3791,7 +3834,9 @@ static void usage(void)
         "                                        extract archive files\n"
         "  rkarc list [-p <password>] <archive.rk>\n"
         "                                        list archive contents\n"
-        "Aliases: c/a/add = create, x/unpack = extract, l/t/test = list\n");
+        "  rkarc test [-p <password>] <archive.rk>\n"
+        "                                        decompress and verify CRCs\n"
+        "Aliases: c/a/add = create, x/unpack = extract, l = list, t = test\n");
     fprintf(stderr,
         "Methods: store (0, default), pwcm (5), fpw1..fpw4 (6..9),\n"
         "         fast/rolz2 (11), lz77 (12), ppmd/ppmdj (14), rolz3/fast15 (15)\n"
@@ -3968,8 +4013,8 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "extract") || !strcmp(cmd, "x") || !strcmp(cmd, "unpack") ||
         !strcmp(cmd, "list") || !strcmp(cmd, "l") || !strcmp(cmd, "t") || !strcmp(cmd, "test")) {
-        int listonly = (!strcmp(cmd, "list") || !strcmp(cmd, "l") ||
-                        !strcmp(cmd, "t") || !strcmp(cmd, "test"));
+        int listonly = (!strcmp(cmd, "list") || !strcmp(cmd, "l"));
+        int testonly = (!strcmp(cmd, "t") || !strcmp(cmd, "test"));
         int argi = 2;
         int npos = 0;
         const char *arcname = 0;
@@ -4007,10 +4052,10 @@ int main(int argc, char **argv)
             argi++;
         }
         if (!arcname) { usage(); free(password_owned); return 1; }
-        if (listonly && npos > 1) { fprintf(stderr, "rkarc: too many arguments\n"); free(password_owned); return 1; }
+        if ((listonly || testonly) && npos > 1) { fprintf(stderr, "rkarc: too many arguments\n"); free(password_owned); return 1; }
         {
-            int rc = cmd_extract_or_list(arcname, dest, listonly, password,
-                                         password_utf8);
+            int rc = cmd_extract_or_list(arcname, dest, listonly, testonly,
+                                         password, password_utf8);
             free(password_owned);
             return rc;
         }
