@@ -21,6 +21,7 @@ typedef struct { u32 lo, hi; } U64;
 static int g_rk_quiet = 0;
 static int g_rk_preserve_meta = 0;
 static int g_rk_detected_method = -1;
+static int g_sfx_template_has_config = 0;
 
 /* from fastdec.c */
 extern void *rc_dec_open(const unsigned char *in, unsigned int inlen,
@@ -1392,11 +1393,13 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         }
         if (ferror(tf)) { fclose(tf); fclose(out); fprintf(stderr, "rkarc: read error\n"); goto done; }
         fclose(tf);
-        fputc(4, out);
-        fputc(0, out);
-        fputc('.', out);
-        fputc(0, out);
-        fputc(0, out);
+        if (!g_sfx_template_has_config) {
+            fputc(4, out);
+            fputc(0, out);
+            fputc('.', out);
+            fputc(0, out);
+            fputc(0, out);
+        }
         pos = ftell(out);
         if (pos < 0) { fclose(out); goto done; }
         base_offset.lo = (u32)pos;
@@ -1857,12 +1860,13 @@ static int vw_open_volume(RkVolWriter *vw)
         }
         if (ferror(tf)) { fclose(tf); fclose(f); return 0; }
         fclose(tf);
-        /* SFX configuration block: varint32 length 4, flags 0, dest ".", empty command */
-        fputc(4, f);
-        fputc(0, f);
-        fputc('.', f);
-        fputc(0, f);
-        fputc(0, f);
+        if (!g_sfx_template_has_config) {
+            fputc(4, f);
+            fputc(0, f);
+            fputc('.', f);
+            fputc(0, f);
+            fputc(0, f);
+        }
         pos = ftell(f);
         if (pos < 0) { fclose(f); return 0; }
         vw->base.lo = (u32)pos;
@@ -2830,12 +2834,14 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
         }
         if (ferror(tf)) { fclose(tf); fclose(out); fprintf(stderr, "rkarc: read error\n"); goto done; }
         fclose(tf);
-        /* SFX configuration block: varint length 4, flags 0, destination ".", empty command */
-        fputc(4, out);
-        fputc(0, out);
-        fputc('.', out);
-        fputc(0, out);
-        fputc(0, out);
+        /* SFX configuration block unless the template already includes one. */
+        if (!g_sfx_template_has_config) {
+            fputc(4, out);
+            fputc(0, out);
+            fputc('.', out);
+            fputc(0, out);
+            fputc(0, out);
+        }
         pos = ftell(out);
         if (pos < 0) { fclose(out); goto done; }
         base_offset.lo = (u32)pos;
@@ -5251,6 +5257,226 @@ done:
     return ok;
 }
 
+static char *rk_make_temp_sfx(const char *reference, const char *ext)
+{
+    const char *last = 0;
+    const char *p = reference;
+    size_t dirlen = 0;
+    DWORD pid = GetCurrentProcessId();
+    DWORD tick = GetTickCount();
+    u32 i;
+    while (*p) {
+        if (*p == '\\' || *p == '/') last = p;
+        ++p;
+    }
+    if (last) dirlen = (size_t)(last - reference) + 1u;
+    for (i = 0; i < 10000u; ++i) {
+        char stem[4096];
+        char path[4096];
+        char k00[4096];
+        char rkp[4096];
+        int len;
+        if (dirlen + 80u >= sizeof(stem)) return 0;
+        memcpy(stem, reference, dirlen);
+        stem[dirlen] = 0;
+        len = sprintf(stem + dirlen, "~rkarc_sfx_%lu_%lu_%u",
+                      (unsigned long)pid, (unsigned long)tick,
+                      (unsigned)i);
+        if (len <= 0 || dirlen + (size_t)len + 16u >= sizeof(path)) return 0;
+        sprintf(path, "%s%s", stem, ext);
+        sprintf(k00, "%s.k00", stem);
+        sprintf(rkp, "%s.rk", stem);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesA(k00) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesA(rkp) == INVALID_FILE_ATTRIBUTES)
+            return xstrdup(path);
+    }
+    return 0;
+}
+
+static char *rk_find_sfx_vol0(const char *src_full)
+{
+    u32 fidx = 0;
+    if (!rk_ends_with_rk(src_full)) {
+        if (!rk_file_footer_index(src_full, &fidx) || fidx != 0u) return 0;
+        return xstrdup(src_full);
+    }
+    if (!rk_file_footer_index(src_full, &fidx) || fidx == 0u) return 0;
+    {
+        char *k00 = rk_replace_ext(src_full, ".k00");
+        DWORD a = k00 ? GetFileAttributesA(k00) : INVALID_FILE_ATTRIBUTES;
+        free(k00);
+        if (a != INVALID_FILE_ATTRIBUTES) return 0;
+    }
+    {
+        static const char *const exts[2] = { ".exe", ".sfx" };
+        int i;
+        for (i = 0; i < 2; ++i) {
+            char *cand = rk_replace_ext(src_full, exts[i]);
+            u32 idx = 0;
+            if (cand && GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES &&
+                rk_file_footer_index(cand, &idx) && idx == 0u)
+                return cand;
+            free(cand);
+        }
+    }
+    return 0;
+}
+
+static char *rk_extract_sfx_prefix(const char *vol0_path, const char *dir)
+{
+    u32 len = 0;
+    u8 *data = read_whole_file(vol0_path, &len);
+    char *outpath;
+    FILE *f;
+    U64 base;
+    if (!data) return 0;
+    if (len < 59u) { free(data); return 0; }
+    if (data[len - 46u] != 0xACu || get32le(data + len - 46u + 1u) != 32u ||
+        data[len - 46u + 37u] != 32u) {
+        free(data);
+        return 0;
+    }
+    base = get64le(data + len - 46u + 5u);
+    if (base.hi != 0u || base.lo < 13u || base.lo > len - 59u ||
+        data[base.lo] != 0xAAu) {
+        free(data);
+        return 0;
+    }
+    outpath = (char*)xmalloc(strlen(dir) + 32u);
+    if (!outpath) { free(data); return 0; }
+    sprintf(outpath, "%s\\sfx_prefix.bin", dir);
+    f = fopen(outpath, "wb");
+    if (!f) { free(outpath); free(data); return 0; }
+    if (base.lo && fwrite(data, 1, (size_t)base.lo, f) != (size_t)base.lo) {
+        fclose(f);
+        remove(outpath);
+        free(outpath);
+        free(data);
+        return 0;
+    }
+    fclose(f);
+    free(data);
+    return outpath;
+}
+
+static int rk_move_sfx_output(const char *tmp_vol0, const char *dst_vol0,
+                              int multi_out)
+{
+    char *tmp_stem = rk_replace_ext(tmp_vol0, "");
+    char *dst_stem = rk_replace_ext(dst_vol0, "");
+    char wildcard[4096];
+    HANDLE h;
+    WIN32_FIND_DATAA fd;
+    u32 i;
+    int ok = 1;
+    if (!tmp_stem || !dst_stem) {
+        free(tmp_stem); free(dst_stem);
+        return 0;
+    }
+    {
+        char chk[4096];
+        if (strlen(tmp_stem) + 4u < sizeof(chk)) {
+            sprintf(chk, "%s.rk", tmp_stem);
+            multi_out = (GetFileAttributesA(chk) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+        } else {
+            multi_out = 0;
+        }
+    }
+    /* Remove old destination volume files. */
+    if (strlen(dst_stem) + 6u < sizeof(wildcard)) {
+        sprintf(wildcard, "%s.k??", dst_stem);
+        h = FindFirstFileA(wildcard, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            const char *sl = strrchr(dst_vol0, '\\');
+            const char *sl2 = strrchr(dst_vol0, '/');
+            char dir[4096];
+            if (sl2 && (!sl || sl2 > sl)) sl = sl2;
+            if (sl) {
+                size_t dl = (size_t)(sl - dst_vol0);
+                if (dl < sizeof(dir)) {
+                    memcpy(dir, dst_vol0, dl);
+                    dir[dl] = 0;
+                } else dir[0] = 0;
+            } else strcpy(dir, ".");
+            do {
+                char full[4096];
+                if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, ".."))
+                    continue;
+                if (rk_join_path(full, sizeof(full), dir, fd.cFileName)) {
+                    rk_clear_readonly_attr(full);
+                    DeleteFileA(full);
+                }
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        {
+            char dst_rk[4096];
+            sprintf(dst_rk, "%s.rk", dst_stem);
+            rk_clear_readonly_attr(dst_rk);
+            DeleteFileA(dst_rk);
+        }
+    }
+    /* Move intermediate SFX volumes .k01 .. .kNN. */
+    for (i = 1u; i < 4096u; ++i) {
+        char sv[4096], dv[4096];
+        if (strlen(tmp_stem) + 8u >= sizeof(sv) ||
+            strlen(dst_stem) + 8u >= sizeof(dv)) { ok = 0; break; }
+        sprintf(sv, "%s.k%02u", tmp_stem, (unsigned)i);
+        if (GetFileAttributesA(sv) == INVALID_FILE_ATTRIBUTES) break;
+        if (!multi_out) {
+            rk_clear_readonly_attr(sv);
+            DeleteFileA(sv);
+            continue;
+        }
+        sprintf(dv, "%s.k%02u", dst_stem, (unsigned)i);
+        if (!rk_move_file_replace(sv, dv)) { ok = 0; break; }
+    }
+    if (ok && multi_out) {
+        char tmp_rk[4096], dst_rk[4096];
+        if (strlen(tmp_stem) + 4u >= sizeof(tmp_rk) ||
+            strlen(dst_stem) + 4u >= sizeof(dst_rk)) ok = 0;
+        else {
+            sprintf(tmp_rk, "%s.rk", tmp_stem);
+            sprintf(dst_rk, "%s.rk", dst_stem);
+            if (!rk_move_file_replace(tmp_rk, dst_rk)) ok = 0;
+        }
+    }
+    if (ok && !rk_move_file_replace(tmp_vol0, dst_vol0)) ok = 0;
+    free(tmp_stem);
+    free(dst_stem);
+    return ok;
+}
+
+static void rk_cleanup_temp_output(const char *tmp_arc)
+{
+    char *stem;
+    u32 i;
+    if (!tmp_arc) return;
+    rk_clear_readonly_attr(tmp_arc);
+    DeleteFileA(tmp_arc);
+    stem = rk_replace_ext(tmp_arc, "");
+    if (!stem) return;
+    {
+        char rkp[4096];
+        if (strlen(stem) + 4u < sizeof(rkp)) {
+            sprintf(rkp, "%s.rk", stem);
+            rk_clear_readonly_attr(rkp);
+            DeleteFileA(rkp);
+        }
+    }
+    for (i = 0; i < 4096u; ++i) {
+        char path[4096];
+        if (strlen(stem) + 8u >= sizeof(path)) break;
+        sprintf(path, "%s.k%02u", stem, (unsigned)i);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            rk_clear_readonly_attr(path);
+            DeleteFileA(path);
+        }
+    }
+    free(stem);
+}
+
 static int cmd_modify(int kind, int argc, char **argv, int argi,
                       ModifyOpts *opts)
 {
@@ -5270,6 +5496,10 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
     int rc = 1, i;
     int need_files = 0;
     int npos;
+    int src_is_sfx = 0;
+    char *sfx_vol0 = 0;
+    char *sfx_prefix_dir = 0;
+    char *sfx_prefix_file = 0;
     /* kinds: 0=append 1=update 2=delete 3=rename 4=repack/repair 5=convert */
     npos = argc - argi;
     if (kind == 0) { action = "Appended to"; need_files = npos - 1; if (npos < 2) goto usage_err; }
@@ -5284,11 +5514,18 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
     src_full = rk_full_path_dup(src_arg);
     if (!src_full) goto done;
     if (kind != 5) {
-        if (!rk_ends_with_rk(src_full)) {
-            fprintf(stderr, "rkarc: modify operations require a final .rk archive\n");
-            goto done;
+        char *vol0 = rk_find_sfx_vol0(src_full);
+        if (vol0) {
+            src_is_sfx = 1;
+            sfx_vol0 = vol0;
+            dst_full = xstrdup(vol0);
+        } else {
+            if (!rk_ends_with_rk(src_full)) {
+                fprintf(stderr, "rkarc: modify operations require a final .rk archive or SFX .exe\n");
+                goto done;
+            }
+            dst_full = xstrdup(src_full);
         }
-        dst_full = xstrdup(src_full);
     } else {
         dst_full = rk_full_path_dup(dst_arg);
         if (!rk_ends_with_rk(dst_full)) {
@@ -5324,6 +5561,15 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
     if (target_enc && !opts->password) {
         fprintf(stderr, "rkarc: target archive is encrypted; password required\n");
         goto done;
+    }
+    if (src_is_sfx) {
+        sfx_prefix_dir = rk_create_temp_dir();
+        if (!sfx_prefix_dir) goto done;
+        sfx_prefix_file = rk_extract_sfx_prefix(sfx_vol0, sfx_prefix_dir);
+        if (!sfx_prefix_file) {
+            fprintf(stderr, "rkarc: cannot preserve SFX header/config\n");
+            goto done;
+        }
     }
 
     stage = rk_create_temp_dir();
@@ -5456,7 +5702,20 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
         goto done_after_extract;
     }
     rk_ensure_parent_dirs(dst_full);
-    tmp_arc = rk_make_temp_archive(dst_full);
+    if (src_is_sfx) {
+        const char *base_name = sfx_vol0;
+        const char *p = sfx_vol0;
+        const char *dot = 0;
+        while (*p) {
+            if (*p == '\\' || *p == '/') { base_name = p + 1; dot = 0; }
+            else if (*p == '.') dot = p;
+            ++p;
+        }
+        if (!dot || strlen(dot) >= 6u) dot = ".exe";
+        tmp_arc = rk_make_temp_sfx(sfx_vol0, dot);
+    } else {
+        tmp_arc = rk_make_temp_archive(dst_full);
+    }
     if (!tmp_arc) {
         fprintf(stderr, "rkarc: cannot create temporary archive name\n");
         goto done_after_extract;
@@ -5477,16 +5736,25 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
         else if (g_rk_detected_method >= 0 &&
                  rk_method_compatible(g_rk_detected_method, target_legacy))
             use_method = g_rk_detected_method;
-        rc = cmd_create(tmp_arc, 0, use_method,
+        if (src_is_sfx) g_sfx_template_has_config = 1;
+        rc = cmd_create(tmp_arc, src_is_sfx ? sfx_prefix_file : 0,
+                        use_method,
                         target_enc, opts->password, opts->password_utf8,
                         (int)nnames, names, opts->volume_size,
                         target_legacy, &opts->legacy_opts);
+        g_sfx_template_has_config = 0;
     }
     g_rk_quiet = 0;
     SetCurrentDirectoryA(oldcwd);
     have_cwd = 0;
     if (rc != 0) { rc = 1; goto done_after_extract; }
-    if (!rk_move_archive_output(tmp_arc, dst_full)) {
+    if (src_is_sfx) {
+        if (!rk_move_sfx_output(tmp_arc, sfx_vol0,
+                                opts->volume_size > 0u ? 1 : 0)) {
+            fprintf(stderr, "rkarc: cannot replace destination SFX archive\n");
+            goto done_after_extract;
+        }
+    } else if (!rk_move_archive_output(tmp_arc, dst_full)) {
         fprintf(stderr, "rkarc: cannot replace destination archive\n");
         goto done_after_extract;
     }
@@ -5497,27 +5765,7 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
         printf("%s archive '%s'\n", action, src_arg);
 
 done_after_extract:
-    if (tmp_arc) {
-        char *k00 = rk_replace_ext(tmp_arc, ".k00");
-        if (k00 && GetFileAttributesA(k00) != INVALID_FILE_ATTRIBUTES) {
-            /* Clean remaining un-moved temp volumes if replacement failed. */
-            u32 vi;
-            for (vi = 0; vi < 4096u; ++vi) {
-                char sx[32];
-                char *v = 0;
-                sprintf(sx, ".k%02u", (unsigned)vi);
-                v = rk_replace_ext(tmp_arc, sx);
-                if (!v) break;
-                if (GetFileAttributesA(v) == INVALID_FILE_ATTRIBUTES) {
-                    free(v); break;
-                }
-                rk_clear_readonly_attr(v); DeleteFileA(v); free(v);
-            }
-        }
-        if (k00) free(k00);
-        rk_clear_readonly_attr(tmp_arc);
-        DeleteFileA(tmp_arc);
-    }
+    if (tmp_arc) rk_cleanup_temp_output(tmp_arc);
     if (have_cwd) SetCurrentDirectoryA(oldcwd);
     if (stage) {
         rk_remove_tree(stage);
@@ -5531,6 +5779,12 @@ done_after_extract:
     free(src_full);
     free(dst_full);
     free(tmp_arc);
+    free(sfx_vol0);
+    if (sfx_prefix_dir) {
+        rk_remove_tree(sfx_prefix_dir);
+        free(sfx_prefix_dir);
+    }
+    free(sfx_prefix_file);
     free(opts->password_owned);
     opts->password_owned = 0;
     return rc;
@@ -5541,6 +5795,12 @@ usage_err:
 done:
     free(src_full);
     free(dst_full);
+    free(sfx_vol0);
+    if (sfx_prefix_dir) {
+        rk_remove_tree(sfx_prefix_dir);
+        free(sfx_prefix_dir);
+    }
+    free(sfx_prefix_file);
     free(opts->password_owned);
     opts->password_owned = 0;
     return rc;
@@ -5566,11 +5826,11 @@ static void usage(void)
         "  rkarc test [-p <password>] <archive.rk>\n"
         "                                        decompress and verify CRCs\n");
     fprintf(stderr,
-        "  rkarc append [opts] <archive.rk> <file>...\n"
-        "  rkarc update [opts] <archive.rk> <file>...\n"
-        "  rkarc delete [opts] <archive.rk> <member>...\n"
-        "  rkarc rename [opts] <archive.rk> <old> <new>\n"
-        "  rkarc repack|repair [opts] <archive.rk>\n"
+        "  rkarc append [opts] <archive.rk|sfx.exe> <file>...\n"
+        "  rkarc update [opts] <archive.rk|sfx.exe> <file>...\n"
+        "  rkarc delete [opts] <archive.rk|sfx.exe> <member>...\n"
+        "  rkarc rename [opts] <archive.rk|sfx.exe> <old> <new>\n"
+        "  rkarc repack|repair [opts] <archive.rk|sfx.exe>\n"
         "  rkarc convert [opts] <src.rk> <dst.rk>\n"
         "                                        modify or repack existing archives\n");
     fprintf(stderr,

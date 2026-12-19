@@ -71,10 +71,11 @@ Encrypted sources preserve their cipher method and require the password;
 `-e` can select a different cipher.  Without `-m`, an existing compatible
 codec method is preserved when possible, otherwise stored (`0`) is used.
 `-v` rebuilds multi-volume output; old sibling volume files are removed when
-the replacement has fewer volumes.  These commands target regular final
-`.rk` archives (including multi-volume and encrypted archives); in-place
-modification of a self-extracting `.exe` wrapper is not performed, though it
-can be used as a `convert` source.
+the replacement has fewer volumes.  These commands also modify single-volume
+and multi-volume SFX `.exe` archives in place (or via the final `.rk` sibling
+of a multi-volume SFX), preserving the original PE stub and SFX config block
+byte-for-byte and rebuilding the executable archive around it.  SFX volume
+layouts are contracted to a single `.exe` when `-v` is omitted.
 
 Options may use `--method`, `--encrypt`/`--cipher`, and `--password`; attached
 forms such as `-ppassword`, `--password=password` and `-eaes256` also work.
@@ -252,10 +253,12 @@ rkarc extract setup.exe out
   side-channel formatting wrappers with fragment descriptor bytes and custom
   charset metadata.  The legacy ROLZ data encoder emits literal, hash-match,
   rep-match and short-rep tokens.  Archive modification commands rebuild
-  regular `.rk` archives (including encrypted and multi-volume files) through
-  a staged extraction/recreate pass and preserve source format, compatible
-  compression method, and cipher method when no overriding option is given.
-  In-place modification of SFX `.exe` wrappers, portable Unicode member-name
-  transcoding across arbitrary ANSI code pages, and higher-level compression
-  profile controls remain outside the current feature set.
+  regular `.rk` archives and SFX `.exe` wrappers (including encrypted and
+  multi-volume files) through a staged extraction/recreate pass and preserve
+  source format, compatible compression method, and cipher method when no
+  overriding option is given.  SFX modification preserves the original stub
+  and config block and rebuilds the executable wrapper around the new archive.
+  Portable Unicode member-name transcoding across arbitrary ANSI code pages
+  and higher-level compression profile controls remain outside the current
+  feature set.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

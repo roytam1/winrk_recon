@@ -583,13 +583,22 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   `field24` slot and the real WinRK CRC-32; the block, fragment and file
   fields shrink to the minimum big-endian widths needed for the value.
 - `append`, `update`, `delete` and `rename` operate on regular final `.rk`
-  files by extracting all members into a temporary staging directory,
-  applying the changes, and rebuilding the archive with the existing legacy
-  or modern writer.  The source container format is preserved unless
-  `--format`/`--legacy` is supplied; a compatible source compression method
-  and the source encryption method/password are preserved automatically when
-  no overriding `-m`/`-e` option is given.  Temporary rebuilt volumes are
-  committed over the destination and stale `.kNN` siblings are removed.
+  files and SFX `.exe` volume-0 files by extracting all members into a
+  temporary staging directory, applying the changes, and rebuilding the
+  archive with the existing legacy or modern writer.  The source container
+  format is preserved unless `--format`/`--legacy` is supplied; a compatible
+  source compression method and the source encryption method/password are
+  preserved automatically when no overriding `-m`/`-e` option is given.
+  Temporary rebuilt volumes are committed over the destination and stale
+  `.kNN` siblings are removed.
+- For SFX in-place modification, the original bytes from the beginning of the
+  executable through the SFX config block (up to the volume header at the
+  old footer `volume_start_offset`) are copied verbatim as the new SFX prefix;
+  the rebuild does not append a duplicate config block.  Single-volume SFX
+  remains a single `.exe` unless `-v` requests a multi-volume layout;
+  multi-volume SFX uses `<base>.exe` plus `<base>.k01...<base>.rk` and can also
+  be modified through its final `.rk` path.  Omitting `-v` contracts a
+  multi-volume SFX back to a single `.exe` and removes stale sibling volumes.
 - `repack` / `repair` performs the same staged extraction/recreate pass without
   member changes; `convert` writes to a separate destination archive (and can
   read SFX or multi-volume sources).

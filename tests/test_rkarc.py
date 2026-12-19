@@ -1261,6 +1261,142 @@ def test_archive_modification():
         )
 
 
+def test_sfx_modification():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        stub = t / "stub.exe"
+        stub.write_bytes(b"MZ" + b"sfx test stub payload" * 40)
+        a = t / "a.txt"
+        a.write_bytes(b"Alpha SFX member\n" * 30)
+        b = t / "b.bin"
+        b.write_bytes(bytes(range(256)) * 3)
+        c = t / "c.txt"
+        c.write_bytes(b"Charlie added")
+        big = t / "big.bin"
+        big.write_bytes(bytes((i * 13) & 0xFF for i in range(3000)))
+
+        def sfx_prefix(path):
+            data = path.read_bytes()
+            foot = len(data) - 46
+            if data[foot:foot + 1] != b"\xac":
+                return None
+            base = int.from_bytes(data[foot + 5:foot + 13], "little")
+            return data[:base], data[base:]
+
+        def extract_files(arc, out, extra=()):
+            if out.exists():
+                import shutil
+                shutil.rmtree(out)
+            res = run(["extract"] + list(extra) + [arc, out])
+            got = {}
+            if out.exists():
+                for p in out.rglob("*"):
+                    if p.is_file():
+                        got[str(p.relative_to(out)).replace("\\", "/")] = p.read_bytes()
+            return res, got
+
+        # Single-volume modern SFX in-place modification.
+        sfx = t / "install.exe"
+        res = run(["create-sfx", "-m", "11", sfx, stub, a, b])
+        prefix0 = sfx_prefix(sfx)
+        res2 = run(["append", sfx, c])
+        prefix1 = sfx_prefix(sfx)
+        ext, got = extract_files(sfx, t / "out_sfx")
+        listed = run(["list", sfx])
+        tst = run(["test", sfx])
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0 and listed.returncode == 0
+            and tst.returncode == 0
+            and prefix0 is not None and prefix1 is not None
+            and prefix1[0] == prefix0[0]
+            and not (t / "install.rk").exists()
+            and got == {"a.txt": a.read_bytes(), "b.bin": b.read_bytes(),
+                        "c.txt": c.read_bytes()},
+            "single-volume SFX append/prefix preservation",
+        )
+
+        res = run(["rename", sfx, "a.txt", "nested/a2.txt"])
+        ext, got = extract_files(sfx, t / "out_sfx2")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and sfx_prefix(sfx)[0] == prefix0[0]
+            and sorted(got) == ["b.bin", "c.txt", "nested/a2.txt"]
+            and got["nested/a2.txt"] == a.read_bytes(),
+            "single-volume SFX rename",
+        )
+
+        res = run(["delete", sfx, "b.bin"])
+        ext, got = extract_files(sfx, t / "out_sfx3")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and sfx_prefix(sfx)[0] == prefix0[0]
+            and sorted(got) == ["c.txt", "nested/a2.txt"],
+            "single-volume SFX delete",
+        )
+
+        # Encrypted legacy SFX append.
+        esfx = t / "enc_sfx.exe"
+        res = run(["create-sfx", "--legacy", "-m", "rolz", "-e", "square",
+                   "-p", "pw", esfx, stub, a])
+        eprefix = sfx_prefix(esfx)
+        res2 = run(["append", "-p", "pw", esfx, b])
+        ext, got = extract_files(esfx, t / "out_esfx", ("-p", "pw"))
+        nopw = run(["append", esfx, c])
+        wrong = run(["append", "-p", "wrong", esfx, c])
+        ext_after, _ = extract_files(esfx, t / "out_esfx2", ("-p", "pw"))
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0 and ext_after.returncode == 0
+            and sfx_prefix(esfx)[0] == eprefix[0]
+            and got == {"a.txt": a.read_bytes(), "b.bin": b.read_bytes()}
+            and nopw.returncode != 0 and wrong.returncode != 0,
+            "encrypted SFX modification",
+        )
+
+        # Multi-volume SFX: append with -v, then delete without -v to contract
+        # to a single executable and remove stale volumes.
+        msfx = t / "multi.exe"
+        res = run(["create-sfx", "-m", "0", "-v", "500", msfx, stub, big, a])
+        mprefix = sfx_prefix(msfx)
+        res2 = run(["append", "-v", "500", msfx, c])
+        ext, got = extract_files(msfx, t / "out_msfx")
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0
+            and sfx_prefix(msfx)[0] == mprefix[0]
+            and (t / "multi.rk").exists() and (t / "multi.k01").exists()
+            and got == {"big.bin": big.read_bytes(), "a.txt": a.read_bytes(),
+                        "c.txt": c.read_bytes()},
+            "multi-volume SFX append",
+        )
+
+        res = run(["delete", msfx, "big.bin"])
+        ext, got = extract_files(msfx, t / "out_msfx2")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and sfx_prefix(msfx)[0] == mprefix[0]
+            and not (t / "multi.rk").exists()
+            and not (t / "multi.k01").exists()
+            and got == {"a.txt": a.read_bytes(), "c.txt": c.read_bytes()},
+            "multi-volume SFX contraction",
+        )
+
+        # Modifying via the final .rk of a multi-volume SFX updates volume 0.
+        msfx2 = t / "multi2.exe"
+        res = run(["create-sfx", "-m", "0", "-v", "500", msfx2, stub, big])
+        mprefix2 = sfx_prefix(msfx2)
+        res2 = run(["append", "-v", "500", t / "multi2.rk", c])
+        ext, got = extract_files(t / "multi2.rk", t / "out_msfx3")
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0
+            and sfx_prefix(msfx2)[0] == mprefix2[0]
+            and got == {"big.bin": big.read_bytes(), "c.txt": c.read_bytes()},
+            "multi-volume SFX append via final .rk",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -1460,6 +1596,7 @@ def main():
     test_adaptive_side_channel()
     test_overlapping_custom_charset()
     test_archive_modification()
+    test_sfx_modification()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()
