@@ -32,8 +32,8 @@ mingw32-make test
 ## Usage
 
 ```
-rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--legacy] <archive.rk> [<file>...]
-rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--legacy] <out.exe> <stub.exe> [<file>...]
+rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--profile <name>] [-b <block-size>] [--legacy] <archive.rk> [<file>...]
+rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [--profile <name>] [-b <block-size>] [--legacy] <out.exe> <stub.exe> [<file>...]
 rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
 rkarc list [-p <password>] <archive.rk|archive.exe>
 rkarc test [-p <password>] <archive.rk|archive.exe>
@@ -65,7 +65,8 @@ The modification commands re-stage all members and rebuild the archive:
   or `--legacy` to choose the target container format.
 
 Common create options are accepted (`-m`, `-e`, `-p`/password sources, `-v`,
-`--legacy`, `--format`, wrapper/charset/side-channel options).  Without an
+`--legacy`, `--format`, `--profile`, `--block-size`, wrapper/charset/
+side-channel options).  Without an
 explicit format option, in-place commands preserve the source container format.
 Encrypted sources preserve their cipher method and require the password;
 `-e` can select a different cipher.  Without `-m`, an existing compatible
@@ -137,6 +138,34 @@ created with:
   EOL side stream A, indentation side stream B and per-fragment formatting
   side buffers; not combinable with `--legacy-text-fragment`.
 
+Compression profile presets can be selected with
+`-P <name>` / `--profile <name>` / `--compression-profile <name>`:
+
+| Profile | Modern method | Legacy method (`--legacy`) | Profile codec defaults |
+|---|---|---|---|
+| `store` | `0` | stored | - |
+| `fast` (alias `fastest`, `mobile`) | `11` (ROLZ2) | ROLZ | - |
+| `normal` (alias `rolz`) | `15` (ROLZ3) | ROLZ | - |
+| `high` | `14` (PPMdJ/text) | PPMD | 32 MiB memory, order 12 |
+| `max` (alias `maximum`, `best`, `ultra`) | `14` (PPMdJ/text) | PPMZ | 128 MiB memory, order 16 |
+
+Profiles are command-line presets (the container has no profile record);
+explicit `-m`/`--method`, `--ppmd-memory`, `--ppmd-order`, wrapper, charset
+and side-channel options override the corresponding profile defaults.  An
+explicit `-m` keeps a method-14-only profile from applying PPMd defaults when
+the resulting method is not 14.
+
+`-b <size>` / `--block-size <size>` (aliases `--split-size`,
+`--max-block-size`, `--block-split`, accepting `k`/`m` suffixes) splits each
+input file into independent compressed data blocks of at most `<size>`
+uncompressed bytes.  Every split block receives its own container block
+record and fragments; files can therefore span multiple blocks while the
+fragment/CRC metadata still reconstructs the original file.  This works for
+modern and legacy archives, stored/compressed/side-channel/text-wrapper
+payloads, encrypted archives, multi-volume archives and SFX wrappers, and is
+also accepted by the archive modification commands.  `--block-size 0` or
+`--no-block-split` / `--no-split` uses the default one-block-per-file layout.
+
 Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
 
 - `--text-outer <2|3|4>`: text wrapper outer type (default `2`);
@@ -158,6 +187,8 @@ Examples:
 
 ```
 rkarc create test.rk hello.txt data.bin
+rkarc create --profile max -b 4m big.rk file1.bin file2.bin
+rkarc create --legacy --profile high --block-size 1m old.rk data.bin
 rkarc create --legacy old.rk hello.txt data.bin
 rkarc create -m 11 test.rk hello.txt data.bin
 rkarc create -m 11 -e twofish-256 -p secret enc.rk hello.txt
@@ -270,5 +301,8 @@ rkarc extract setup.exe out
   Unicode paths/member names are handled through Windows wide-character
   command-line and filesystem APIs with UTF-8 internal/archive names and an
   ANSI-code-page fallback when reading legacy archives.  Higher-level
-  compression profile controls remain outside the current feature set.
+  compression profile presets (`--profile`) and size-bounded block splitting
+  (`--block-size`) are supported; WinRK's content-adaptive split analyser
+  heuristics beyond explicit block splitting remain outside the current
+  feature set.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

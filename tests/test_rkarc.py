@@ -1496,6 +1496,325 @@ def test_unicode_filenames():
         )
 
 
+def test_compression_profiles_and_block_splitting():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        data_a = bytes((i * 73 + 11) & 255 for i in range(1000))
+        data_b = b"Block split text line.\r\n" * 70
+        data_c = b"Gamma appended payload " * 40
+        fa = t / "alpha.bin"
+        fb = t / "beta.txt"
+        fc = t / "gamma.txt"
+        empty = t / "empty.bin"
+        fa.write_bytes(data_a)
+        fb.write_bytes(data_b)
+        fc.write_bytes(data_c)
+        empty.write_bytes(b"")
+        expected = {
+            "alpha.bin": data_a,
+            "beta.txt": data_b,
+            "empty.bin": b"",
+        }
+
+        def cd_info(path):
+            data = path.read_bytes()
+            if len(data) < 59:
+                return None
+            body = int.from_bytes(data[-50:-46], "little")
+            cd = len(data) - 55 - body
+            if cd < 0 or data[cd] != 0xCD:
+                return None
+            h = cd + 5
+            return {
+                "files": int.from_bytes(data[h + 8:h + 12], "little"),
+                "frags": int.from_bytes(data[h + 24:h + 28], "little"),
+                "blocks": int.from_bytes(data[h + 40:h + 44], "little"),
+                "flags": int.from_bytes(data[h + 56:h + 60], "little"),
+            }
+
+        def first_payload(path):
+            data = path.read_bytes()
+            ln = int.from_bytes(data[14:18], "little")
+            return data[18:18 + ln]
+
+        def extracted(arc, out, extra=()):
+            res = run(["extract"] + list(extra) + [arc, out])
+            got = {}
+            if out.exists():
+                for p in out.rglob("*"):
+                    if p.is_file():
+                        got[p.name] = p.read_bytes()
+            return res, got
+
+        # Higher-level modern profiles select the documented codec/profile
+        # and round-trip every member (including an empty file).
+        modern_profiles = (
+            ("store", None, None),
+            ("fast", 11, None),
+            ("normal", 15, None),
+            ("high", 14, ((12 - 1) << 10) | (32 - 1)),
+            ("max", 14, ((16 - 1) << 10) | (128 - 1)),
+        )
+        for prof, method, packed in modern_profiles:
+            arc = t / f"prof_modern_{prof}.rk"
+            res = run(["create", "--profile", prof, arc, fa, fb, empty])
+            out = t / f"out_prof_modern_{prof}"
+            ext, got = extracted(arc, out)
+            tst = run(["test", arc])
+            payload = first_payload(arc) if res.returncode == 0 else b""
+            if prof == "store":
+                hdr_ok = payload[:2] == b"\x00\x00"
+            elif prof in ("fast", "normal"):
+                hdr_ok = (len(payload) >= 3 and payload[:2] == b"\x01\x00"
+                          and payload[2] == method)
+            else:
+                hdr_ok = (len(payload) >= 5 and payload[:2] == b"\x02\x00"
+                          and payload[2] == 14
+                          and int.from_bytes(payload[3:5], "little") == packed)
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0 and got == expected and hdr_ok,
+                f"compression profile modern {prof}",
+            )
+
+        legacy_profiles = (
+            ("store", 0),
+            ("fast", 4),
+            ("normal", 4),
+            ("high", 8),
+            ("max", 8),
+        )
+        for prof, flag in legacy_profiles:
+            arc = t / f"prof_legacy_{prof}.rk"
+            res = run(["create", "--legacy", "--profile", prof,
+                       arc, fa, fb, empty])
+            out = t / f"out_prof_legacy_{prof}"
+            ext, got = extracted(arc, out)
+            tst = run(["test", arc])
+            info = cd_info(arc) if res.returncode == 0 else None
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0 and got == expected
+                and info is not None and info["flags"] == flag,
+                f"compression profile legacy {prof}",
+            )
+
+        # Explicit options override profile defaults; explicit -m overrides
+        # the profile method (without pulling in method-14-only defaults).
+        opt_arc = t / "prof_explicit.rk"
+        res = run([
+            "create", "--profile", "max", "--ppmd-memory", "8",
+            "--ppmd-order", "6", "--text-outer", "3", "--charset", "80-ff",
+            opt_arc, fb,
+        ])
+        out = t / "out_prof_explicit"
+        ext, got = extracted(opt_arc, out)
+        payload = first_payload(opt_arc) if res.returncode == 0 else b""
+        packed = ((6 - 1) << 10) | (8 - 1)
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got.get("beta.txt") == data_b and len(payload) >= 6
+            and payload[:2] == b"\x03\x00" and payload[2] == 14
+            and int.from_bytes(payload[3:5], "little") == packed
+            and (payload[5] & 8) != 0,
+            "profile explicit method14/model overrides",
+        )
+
+        ov_arc = t / "prof_override_method.rk"
+        res = run(["create", "--profile", "max", "-m", "11", ov_arc, fa])
+        out = t / "out_prof_override_method"
+        ext, got = extracted(ov_arc, out)
+        payload = first_payload(ov_arc) if res.returncode == 0 else b""
+        legacy_ov = t / "prof_override_legacy.rk"
+        res2 = run(["create", "--legacy", "--profile", "max", "-m", "rolz",
+                    legacy_ov, fa])
+        out2 = t / "out_prof_override_legacy"
+        ext2, got2 = extracted(legacy_ov, out2)
+        info2 = cd_info(legacy_ov) if res2.returncode == 0 else None
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got.get("alpha.bin") == data_a
+            and len(payload) >= 3 and payload[:2] == b"\x01\x00"
+            and payload[2] == 11
+            and res2.returncode == 0 and ext2.returncode == 0
+            and got2.get("alpha.bin") == data_a
+            and info2 is not None and info2["flags"] == 4,
+            "explicit method overrides profile method",
+        )
+
+        bad_profile = run(["create", "--profile", "bogus",
+                           t / "bad_profile.rk", fa])
+        bad_block = run(["create", "--block-size", "nope",
+                         t / "bad_block.rk", fa])
+        bad_ppm = run(["create", "--legacy", "--profile", "max",
+                       "--ppmd-memory", "8", t / "bad_ppm.rk", fa])
+        bad_m11 = run(["create", "-m", "11", "--ppmd-order", "8",
+                       t / "bad_m11.rk", fa])
+        check(
+            bad_profile.returncode != 0 and bad_block.returncode != 0
+            and bad_ppm.returncode != 0 and bad_m11.returncode != 0,
+            "reject invalid profile/block/ppmd combinations",
+        )
+
+        # Bounded block splitting creates multiple data blocks per file and
+        # maps every fragment to its block for both modern and legacy codecs.
+        for method in ("store", "11", "15", "14"):
+            arc = t / f"split_modern_{method}.rk"
+            res = run(["create", "-m", method, "-b", "300",
+                       arc, fa, fb, empty])
+            info = cd_info(arc) if res.returncode == 0 else None
+            out = t / f"out_split_modern_{method}"
+            ext, got = extracted(arc, out)
+            tst = run(["test", arc])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0 and got == expected
+                and info is not None and info["files"] == 3
+                and info["blocks"] > 3 and info["frags"] >= info["blocks"],
+                f"block splitting modern method {method}",
+            )
+
+        for method, flag in (("store", 0), ("rolz", 4), ("ppmd", 8),
+                             ("ppmz", 8)):
+            arc = t / f"split_legacy_{method}.rk"
+            res = run(["create", "--legacy", "-m", method,
+                       "--block-size", "300", arc, fa, fb, empty])
+            info = cd_info(arc) if res.returncode == 0 else None
+            out = t / f"out_split_legacy_{method}"
+            ext, got = extracted(arc, out)
+            tst = run(["test", arc])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0 and got == expected
+                and info is not None and info["flags"] == flag
+                and info["blocks"] > 3 and info["frags"] >= info["blocks"],
+                f"block splitting legacy method {method}",
+            )
+
+        # --no-split / zero block size leave one block per file.
+        nosplit = t / "nosplit.rk"
+        res = run(["create", "-m", "11", "-b", "300", "--no-split",
+                   nosplit, fa, fb, empty])
+        info = cd_info(nosplit) if res.returncode == 0 else None
+        out = t / "out_nosplit"
+        ext, got = extracted(nosplit, out)
+        zero_split = t / "zero_split.rk"
+        res2 = run(["create", "-m", "11", "--block-size", "0",
+                    zero_split, fa, fb, empty])
+        info2 = cd_info(zero_split) if res2.returncode == 0 else None
+        out2 = t / "out_zero_split"
+        ext2, got2 = extracted(zero_split, out2)
+        check(
+            res.returncode == 0 and ext.returncode == 0 and got == expected
+            and info is not None and info["blocks"] == 3
+            and res2.returncode == 0 and ext2.returncode == 0
+            and got2 == expected
+            and info2 is not None and info2["blocks"] == 3,
+            "disable block splitting",
+        )
+
+        # Side-channel wrapper fragments still map to their split blocks.
+        for label, opts in (
+            ("modern", ["create", "-m", "14", "--side-channel",
+                        "-b", "280"]),
+            ("legacy", ["create", "--legacy", "-m", "ppmd",
+                        "--legacy-text", "2", "--side-channel", "-b", "280"]),
+        ):
+            arc = t / f"split_side_{label}.rk"
+            res = run(opts + [arc, fb])
+            info = cd_info(arc) if res.returncode == 0 else None
+            out = t / f"out_split_side_{label}"
+            ext, got = extracted(arc, out)
+            tst = run(["test", arc])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0 and got.get("beta.txt") == data_b
+                and info is not None and info["blocks"] > 1,
+                f"block splitting side-channel {label}",
+            )
+
+        # Encrypted multi-volume SFX and legacy multi-volume splitting.
+        stub = t / "stub.exe"
+        stub.write_bytes(b"MZ" + b"split sfx stub" * 12)
+        sfx = t / "split_mv.exe"
+        res = run([
+            "create-sfx", "--profile", "fast", "-b", "300", "-v", "700",
+            "-e", "square", "-p", "splitpass", sfx, stub, fa, fb,
+        ])
+        info = cd_info(Path(td) / "split_mv.rk") if res.returncode == 0 else None
+        out = t / "out_split_mv_sfx"
+        ext, got = extracted(sfx, out, ["-p", "splitpass"])
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got == {"alpha.bin": data_a, "beta.txt": data_b}
+            and info is not None and info["blocks"] > 2,
+            "block splitting encrypted multi-volume SFX",
+        )
+
+        lmv = t / "split_legacy_mv.rk"
+        res = run([
+            "create", "--legacy", "-m", "ppmd", "-b", "300", "-v", "700",
+            "-e", "square", "-p", "splitpass", lmv, fa, fb,
+        ])
+        out = t / "out_split_legacy_mv"
+        ext, got = extracted(lmv, out, ["-p", "splitpass"])
+        info = cd_info(lmv) if res.returncode == 0 else None
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got == {"alpha.bin": data_a, "beta.txt": data_b}
+            and info is not None and info["blocks"] > 2 and info["flags"] == 9,
+            "block splitting encrypted multi-volume legacy",
+        )
+
+        # Profile and block controls work through staged modification and
+        # conversion, preserving the source method unless overridden.
+        mod = t / "mod_split.rk"
+        res = run(["create", "-m", "0", mod, fa, fb, empty])
+        repack = run(["repack", "--profile", "fast", "-b", "250", mod])
+        info = cd_info(mod) if repack.returncode == 0 else None
+        payload = first_payload(mod) if repack.returncode == 0 else b""
+        out = t / "out_mod_repack"
+        ext, got = extracted(mod, out)
+        check(
+            res.returncode == 0 and repack.returncode == 0
+            and ext.returncode == 0 and got == expected
+            and info is not None and info["blocks"] > 3
+            and len(payload) >= 3 and payload[:2] == b"\x01\x00"
+            and payload[2] == 11,
+            "repack with profile and block splitting",
+        )
+
+        append = run(["append", "-b", "250", mod, fc])
+        out = t / "out_mod_append"
+        ext, got = extracted(mod, out)
+        tst = run(["test", mod])
+        payload2 = first_payload(mod) if append.returncode == 0 else b""
+        check(
+            append.returncode == 0 and ext.returncode == 0
+            and tst.returncode == 0
+            and got == dict(expected, **{"gamma.txt": data_c})
+            and len(payload2) >= 3 and payload2[:2] == b"\x01\x00"
+            and payload2[2] == 11,
+            "append preserves profile method with block splitting",
+        )
+
+        conv = t / "conv_legacy_split.rk"
+        conv_res = run(["convert", "--legacy", "--profile", "high",
+                        "-b", "220", mod, conv])
+        info = cd_info(conv) if conv_res.returncode == 0 else None
+        out = t / "out_conv_legacy_split"
+        ext, got = extracted(conv, out)
+        tst = run(["test", conv])
+        check(
+            conv_res.returncode == 0 and ext.returncode == 0
+            and tst.returncode == 0
+            and got == dict(expected, **{"gamma.txt": data_c})
+            and info is not None and info["flags"] == 8
+            and info["blocks"] > 4,
+            "convert with legacy profile and block splitting",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -1697,6 +2016,7 @@ def main():
     test_archive_modification()
     test_sfx_modification()
     test_unicode_filenames()
+    test_compression_profiles_and_block_splitting()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()

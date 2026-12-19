@@ -935,6 +935,13 @@ static void mb_put_be(MBuf *b, U64 v, int n)
 
 #define LEGACY_MAX_FRAGS 256
 
+#define RK_PROFILE_NONE   0
+#define RK_PROFILE_STORE  1
+#define RK_PROFILE_FAST   2
+#define RK_PROFILE_NORMAL 3
+#define RK_PROFILE_HIGH   4
+#define RK_PROFILE_MAX    5
+
 typedef struct {
     int used;
     int text_outer;       /* 0 = generic outer type 1; 2/3/4 = text wrapper */
@@ -948,7 +955,12 @@ typedef struct {
     u32 ppmd_memory_mb;   /* modern method 14 profile; 0 = default 20 MiB */
     u32 ppmd_order;       /* modern method 14 profile; 0 = default 12 */
     int ppmd_model_opts;  /* --ppmd-memory/--ppmd-order were supplied */
+    int ppmd_memory_set;  /* explicit --ppmd-memory given */
+    int ppmd_order_set;   /* explicit --ppmd-order given */
     int side_channel;     /* --side-channel complex formatting branch */
+    int profile;          /* RK_PROFILE_* preset, 0 = none */
+    int method_set;       /* explicit -m/--method given */
+    u32 block_size;       /* split files into blocks of at most this many bytes */
 } LegacyCreateOpts;
 
 typedef struct {
@@ -965,9 +977,121 @@ static void legacy_chunk_list_free(LegacyChunkList *c)
     memset(c, 0, sizeof(*c));
 }
 
-static int build_legacy_frags_mbuf(MBuf *b, const RkFile *files, u32 n,
-                                   const LegacyChunkList *chunks,
-                                   u32 *out_total);
+/* Output layout assembled by the archive writers: one block per compressed
+ * payload (possibly several per input file when block splitting is enabled),
+ * plus the flat ordered fragment table mapping file byte ranges to blocks. */
+typedef struct {
+    u32 file;
+    U64 start;
+    U64 size;
+    u32 block;
+    u32 crc;
+} RkOutFrag;
+
+typedef struct {
+    u32 nblocks;
+    u32 capblocks;
+    u32 *blockvol;
+    U64 *blockoff;
+    u32 nfrags;
+    u32 capfrags;
+    RkOutFrag *frags;
+} RkOutLayout;
+
+static U64 rk_u64(u32 lo)
+{
+    U64 v;
+    v.lo = lo;
+    v.hi = 0;
+    return v;
+}
+
+static void rk_layout_init(RkOutLayout *l)
+{
+    memset(l, 0, sizeof(*l));
+}
+
+static void rk_layout_free(RkOutLayout *l)
+{
+    if (!l) return;
+    free(l->blockvol);
+    free(l->blockoff);
+    free(l->frags);
+    memset(l, 0, sizeof(*l));
+}
+
+static int rk_layout_add_block(RkOutLayout *l, u32 vol, U64 off)
+{
+    if (l->nblocks == l->capblocks) {
+        u32 nc = l->capblocks ? l->capblocks * 2u : 16u;
+        if (nc <= l->capblocks) return 0;
+        l->blockvol = (u32*)xrealloc(l->blockvol, sizeof(u32) * nc);
+        l->blockoff = (U64*)xrealloc(l->blockoff, sizeof(U64) * nc);
+        l->capblocks = nc;
+    }
+    l->blockvol[l->nblocks] = vol;
+    l->blockoff[l->nblocks] = off;
+    l->nblocks++;
+    return 1;
+}
+
+static int rk_layout_add_frag(RkOutLayout *l, u32 file, U64 start, U64 size,
+                              u32 block, u32 crc)
+{
+    RkOutFrag *f;
+    if (l->nfrags == l->capfrags) {
+        u32 nc = l->capfrags ? l->capfrags * 2u : 32u;
+        if (nc <= l->capfrags) return 0;
+        l->frags = (RkOutFrag*)xrealloc(l->frags,
+                                        sizeof(RkOutFrag) * nc);
+        l->capfrags = nc;
+    }
+    f = &l->frags[l->nfrags++];
+    f->file = file;
+    f->start = start;
+    f->size = size;
+    f->block = block;
+    f->crc = crc;
+    return 1;
+}
+
+static int rk_layout_add_block_frags(RkOutLayout *l, u32 file, u32 range_start,
+                                     u32 range_size, u32 block,
+                                     const LegacyChunkList *chunks,
+                                     u32 range_crc)
+{
+    if (chunks && chunks->count) {
+        u32 c, sum = 0;
+        U64 off = rk_u64(range_start);
+        for (c = 0; c < chunks->count; ++c) {
+            u32 sz = chunks->sizes[c];
+            if (sz > range_size - sum) return 0;
+            if (!rk_layout_add_frag(l, file, off, rk_u64(sz), block,
+                                    chunks->crcs[c]))
+                return 0;
+            off = u64_add(off, rk_u64(sz));
+            sum += sz;
+        }
+        return sum == range_size;
+    }
+    return rk_layout_add_frag(l, file, rk_u64(range_start),
+                              rk_u64(range_size), block, range_crc);
+}
+
+static u32 rk_next_block_size(u32 remaining, u32 block_size)
+{
+    if (remaining == 0u) return 0u;
+    if (block_size != 0u && remaining > block_size) return block_size;
+    return remaining;
+}
+
+static int build_legacy_blocks_mbuf(MBuf *b, const u32 *blockvol,
+                                    const U64 *blockoff, u32 n);
+static int build_legacy_frags_layout(MBuf *b, const RkOutLayout *l,
+                                     u32 *out_total);
+static int build_modern_blocks_layout(MBuf *b, const RkOutLayout *l);
+static int build_modern_frags_layout(MBuf *b, u32 nfiles,
+                                     const RkOutLayout *l, u32 *out_total);
 
 static void legacy_opts_init(LegacyCreateOpts *o)
 {
@@ -1509,7 +1633,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
 {
     FILE *out;
     RkFile *files;
-    U64 *blockoff;
+    RkOutLayout layout;
     u32 i;
     int argi;
     U64 total_size;
@@ -1526,8 +1650,8 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     u8 verifier[20];
     u32 body_len = 68;
     u32 cd_flags = 0;
-    LegacyChunkList *chunk_lists = 0;
     u32 total_frags = 0;
+    u32 block_size = opts ? opts->block_size : 0u;
 
     memset(&cipher, 0, sizeof(cipher));
     if (method != 0 && method != RK_METHOD_LEGACY_ROLZ &&
@@ -1568,13 +1692,8 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     }
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
-    blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
-    chunk_lists = (LegacyChunkList*)xmalloc(sizeof(LegacyChunkList) *
-                                            (nfiles ? nfiles : 1));
     memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
-    memset(blockoff, 0, sizeof(U64) * (nfiles ? nfiles : 1));
-    memset(chunk_lists, 0, sizeof(LegacyChunkList) *
-           (nfiles ? nfiles : 1));
+    rk_layout_init(&layout);
     mb_init(&bblk);
     mb_init(&bfrag);
     mb_init(&bfile);
@@ -1677,15 +1796,11 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     fput32le(out, 0xDABBAD00u);
     fput32le(out, 4);
 
-    /* one data block per file */
+    /* data blocks, optionally split into bounded-size blocks per file */
     for (i = 0; i < (u32)nfiles; i++) {
         FILE *in;
-        RkCrc crc;
         u32 fsz = files[i].size.lo;
-        u8 *raw;
-        u8 *payload;
-        u32 plen;
-        long pos;
+        u32 offset = 0;
 
         in = rk_fopen(names[i], "rb");
         if (!in) {
@@ -1693,78 +1808,107 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
             fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]);
             goto done;
         }
-        raw = (u8*)xmalloc(fsz ? fsz : 1);
-        if (fsz && fread(raw, 1, fsz, in) != fsz) {
-            fclose(in);
-            free(raw);
-            fclose(out);
-            fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
-            goto done;
-        }
-        fclose(in);
-        crc_init(&crc);
-        crc_update(&crc, raw, fsz);
-        files[i].crc = crc_final(&crc);
+        do {
+            u32 rsz;
+            u8 *raw;
+            u8 *payload;
+            u32 plen;
+            u32 range_crc;
+            RkCrc crc;
+            LegacyChunkList chunks;
+            long pos;
+            u32 block_idx;
+            U64 boff;
 
-        payload = make_legacy_block_payload(method, raw, fsz, opts,
-                                            &chunk_lists[i], &plen);
-        free(raw);
-        if (!payload) {
-            fclose(out);
-            fprintf(stderr, "rkarc: legacy compression failed for '%s'\n",
-                    names[i]);
-            goto done;
-        }
-        if (do_enc) {
-            u32 elen = 0;
-            u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
-            free(payload);
-            if (!enc) {
+            if (fsz == 0u)
+                rsz = 0u;
+            else
+                rsz = rk_next_block_size(fsz - offset, block_size);
+            raw = (u8*)xmalloc(rsz ? rsz : 1);
+            if (rsz && fread(raw, 1, rsz, in) != rsz) {
+                free(raw);
+                fclose(in);
                 fclose(out);
-                fprintf(stderr, "rkarc: encryption failed\n");
+                fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
                 goto done;
             }
-            payload = enc;
-            plen = elen;
-        }
-        pos = ftell(out);
-        if (pos < 0 || (u32)(pos - (long)base_offset.lo) > 0xFFFFFFFFu) {
+            crc_init(&crc);
+            crc_update(&crc, raw, rsz);
+            range_crc = crc_final(&crc);
+            memset(&chunks, 0, sizeof(chunks));
+            payload = make_legacy_block_payload(method, raw, rsz, opts,
+                                                &chunks, &plen);
+            free(raw);
+            if (!payload) {
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: legacy compression failed for '%s'\n",
+                        names[i]);
+                goto done;
+            }
+            if (do_enc) {
+                u32 elen = 0;
+                u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
+                free(payload);
+                if (!enc) {
+                    legacy_chunk_list_free(&chunks);
+                    fclose(in);
+                    fclose(out);
+                    fprintf(stderr, "rkarc: encryption failed\n");
+                    goto done;
+                }
+                payload = enc;
+                plen = elen;
+            }
+            pos = ftell(out);
+            if (pos < 0 || (u32)(pos - (long)base_offset.lo) > 0xFFFFFFFFu) {
+                free(payload);
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            boff = rk_u64((u32)(pos - (long)base_offset.lo));
+            block_idx = layout.nblocks;
+            if (!rk_layout_add_block(&layout, 0u, boff) ||
+                !rk_layout_add_block_frags(&layout, i, offset, rsz,
+                                           block_idx, &chunks, range_crc)) {
+                free(payload);
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: metadata too large\n");
+                goto done;
+            }
+            legacy_chunk_list_free(&chunks);
+            fputc(do_enc ? 0xB0 : 0xA0, out);
+            fput32le(out, plen);
+            if (plen && fwrite(payload, 1, plen, out) != plen) {
+                free(payload);
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            fput32le(out, plen);
             free(payload);
-            fclose(out);
-            fprintf(stderr, "rkarc: write error\n");
-            goto done;
-        }
-        blockoff[i].lo = (u32)(pos - (long)base_offset.lo);
-        blockoff[i].hi = 0;
-        fputc(do_enc ? 0xB0 : 0xA0, out);
-        fput32le(out, plen);
-        if (plen && fwrite(payload, 1, plen, out) != plen) {
-            free(payload);
-            fclose(out);
-            fprintf(stderr, "rkarc: write error\n");
-            goto done;
-        }
-        fput32le(out, plen);
-        free(payload);
-        if (ferror(out)) {
-            fclose(out);
-            fprintf(stderr, "rkarc: write error\n");
-            goto done;
-        }
+            if (ferror(out)) {
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            offset += rsz;
+        } while (fsz != 0u && offset < fsz);
+        fclose(in);
     }
 
     /* legacy metadata: compact big-endian field encodings */
-    for (i = 0; i < (u32)nfiles; i++) {
-        int noff = u64_be_width(blockoff[i]);
-        u32 h;
-        if (noff > 8) { fclose(out); goto done; }
-        h = (u32)(((noff - 1) << 2)); /* n0 = 1 for volume index 0 */
-        mb_putc(&bblk, (int)h);
-        mb_putc(&bblk, 0);
-        mb_put_be(&bblk, blockoff[i], noff);
-    }
-    if (!build_legacy_frags_mbuf(&bfrag, files, (u32)nfiles,
-                                 chunk_lists, &total_frags)) {
+    if (!build_legacy_blocks_mbuf(&bblk, layout.blockvol, layout.blockoff,
+                                  layout.nblocks) ||
+        !build_legacy_frags_layout(&bfrag, &layout, &total_frags)) {
         fclose(out);
         goto done;
     }
@@ -1813,7 +1957,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     fput32le(out, total_frags ? total_frags : (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_frags);
-    fput32le(out, (u32)nfiles);
+    fput32le(out, layout.nblocks);
     fput32le(out, 0);
     fput64le(out, off_blocks);
     fput32le(out, cd_flags);
@@ -1869,11 +2013,7 @@ done:
         for (argi = 0; argi < nfiles; argi++) free(files[argi].name);
         free(files);
     }
-    if (chunk_lists) {
-        for (i = 0; i < (u32)nfiles; i++) legacy_chunk_list_free(&chunk_lists[i]);
-        free(chunk_lists);
-    }
-    free(blockoff);
+    rk_layout_free(&layout);
     if (ok && !g_rk_quiet)
         printf("Created legacy archive '%s' with %d file(s).\n", arcname, nfiles);
     return ok ? 0 : 1;
@@ -1925,6 +2065,69 @@ static int parse_volume_size(const char *s, u32 *out)
     if (mult != 1u && v > 0xFFFFFFFFu / mult) return 0;
     *out = v * mult;
     return 1;
+}
+
+static int rk_name_eq_ci(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+static int rk_profile_from_name(const char *s)
+{
+    if (!s || !*s) return RK_PROFILE_NONE;
+    if (rk_name_eq_ci(s, "store") || rk_name_eq_ci(s, "stored") ||
+        rk_name_eq_ci(s, "none") || rk_name_eq_ci(s, "0"))
+        return RK_PROFILE_STORE;
+    if (rk_name_eq_ci(s, "fast") || rk_name_eq_ci(s, "fastest") ||
+        rk_name_eq_ci(s, "mobile") || rk_name_eq_ci(s, "rolz2"))
+        return RK_PROFILE_FAST;
+    if (rk_name_eq_ci(s, "normal") || rk_name_eq_ci(s, "rolz") ||
+        rk_name_eq_ci(s, "rolz3"))
+        return RK_PROFILE_NORMAL;
+    if (rk_name_eq_ci(s, "high"))
+        return RK_PROFILE_HIGH;
+    if (rk_name_eq_ci(s, "max") || rk_name_eq_ci(s, "maximum") ||
+        rk_name_eq_ci(s, "best") || rk_name_eq_ci(s, "ultra"))
+        return RK_PROFILE_MAX;
+    return RK_PROFILE_NONE;
+}
+
+static void rk_apply_profile(int legacy, int *method, LegacyCreateOpts *o)
+{
+    int p;
+    if (!o || o->profile == RK_PROFILE_NONE) return;
+    p = o->profile;
+    if (!o->method_set) {
+        if (p == RK_PROFILE_STORE) *method = 0;
+        else if (p == RK_PROFILE_FAST)
+            *method = legacy ? RK_METHOD_LEGACY_ROLZ : 11;
+        else if (p == RK_PROFILE_NORMAL)
+            *method = legacy ? RK_METHOD_LEGACY_ROLZ : 15;
+        else if (p == RK_PROFILE_HIGH)
+            *method = legacy ? RK_METHOD_LEGACY_PPMD : 14;
+        else if (p == RK_PROFILE_MAX)
+            *method = legacy ? RK_METHOD_LEGACY_PPMZ : 14;
+    }
+    if (!legacy && *method == 14 &&
+        (p == RK_PROFILE_HIGH || p == RK_PROFILE_MAX)) {
+        if (!o->ppmd_memory_set) {
+            o->ppmd_memory_mb = (p == RK_PROFILE_MAX) ? 128u : 32u;
+            o->ppmd_model_opts = 1;
+        }
+        if (!o->ppmd_order_set) {
+            o->ppmd_order = (p == RK_PROFILE_MAX) ? 16u : 12u;
+            o->ppmd_model_opts = 1;
+        }
+    }
 }
 
 static u8 *modern_ppmd_text_payload(const u8 *raw, u32 fsz,
@@ -2369,136 +2572,97 @@ static int build_legacy_blocks_mbuf(MBuf *b, const u32 *blockvol,
     return 1;
 }
 
-static int build_legacy_frags_mbuf(MBuf *b, const RkFile *files, u32 n,
-                                   const LegacyChunkList *chunks,
-                                   u32 *out_total)
+static int build_legacy_frags_layout(MBuf *b, const RkOutLayout *l,
+                                     u32 *out_total)
 {
     u32 i;
-    U64 total;
-    U64 one;
-    total.lo = 0; total.hi = 0;
-    one.lo = 1; one.hi = 0;
-    for (i = 0; i < n; i++) {
-        U64 idx, start;
-        u32 count, c;
-        count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
-        idx.lo = i;
-        idx.hi = 0;
-        start.lo = 0;
-        start.hi = 0;
-        for (c = 0; c < count; ++c) {
-            U64 sz, fsz;
-            int n0, n16, n24, n4, n8;
-            u32 h1, h2, crc;
-            if (chunks && chunks[i].count) {
-                sz.lo = chunks[i].sizes[c];
-                sz.hi = 0;
-                crc = chunks[i].crcs[c];
-            } else {
-                sz = files[i].size;
-                crc = files[i].crc;
-            }
-            fsz = sz;
-            n0 = u64_be_width(idx);
-            n16 = u64_be_width(fsz);
-            n24 = n16;
-            n4 = u64_be_width(idx);
-            n8 = u64_be_width(start);
-            if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4 || n8 > 8) return 0;
-            h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
-            h2 = (u32)((n4 - 1) | ((n8 - 1) << 2));
-            mb_putc(b, (int)h1);
-            mb_put_be(b, idx, n0);
-            mb_put_be(b, fsz, n16);
-            mb_put_be(b, fsz, n24);
-            mb_putc(b, (int)h2);
-            mb_put_be(b, idx, n4);
-            mb_put_be(b, start, n8);
-            mb_putc(b, (int)((crc >> 24) & 0xFFu));
-            mb_putc(b, (int)((crc >> 16) & 0xFFu));
-            mb_putc(b, (int)((crc >> 8) & 0xFFu));
-            mb_putc(b, (int)(crc & 0xFFu));
-            start = u64_add(start, sz);
-            total = u64_add(total, one);
-        }
+    U64 total = rk_u64(0);
+    U64 one = rk_u64(1);
+    for (i = 0; i < l->nfrags; i++) {
+        const RkOutFrag *f = &l->frags[i];
+        U64 blk = rk_u64(f->block);
+        U64 start = f->start;
+        U64 fsz = f->size;
+        U64 file = rk_u64(f->file);
+        int n0 = u64_be_width(blk);
+        int n16 = u64_be_width(fsz);
+        int n24 = n16;
+        int n4 = u64_be_width(file);
+        int n8 = u64_be_width(start);
+        u32 h1, h2, crc = f->crc;
+        if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4 || n8 > 8) return 0;
+        h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
+        h2 = (u32)((n4 - 1) | ((n8 - 1) << 2));
+        mb_putc(b, (int)h1);
+        mb_put_be(b, blk, n0);
+        mb_put_be(b, fsz, n16);
+        mb_put_be(b, fsz, n24);
+        mb_putc(b, (int)h2);
+        mb_put_be(b, file, n4);
+        mb_put_be(b, start, n8);
+        mb_putc(b, (int)((crc >> 24) & 0xFFu));
+        mb_putc(b, (int)((crc >> 16) & 0xFFu));
+        mb_putc(b, (int)((crc >> 8) & 0xFFu));
+        mb_putc(b, (int)(crc & 0xFFu));
+        total = u64_add(total, one);
     }
     if (out_total) *out_total = total.lo;
     return 1;
 }
 
-static int build_modern_frags_mbuf(MBuf *b, const RkFile *files, u32 n,
-                                   const LegacyChunkList *chunks,
-                                   u32 *out_total)
+static int build_modern_blocks_layout(MBuf *b, const RkOutLayout *l)
 {
-    u32 i, c, idx, total_frags = 0, prev_block = 0;
-    int first_block = 1;
-    for (i = 0; i < n; ++i) {
-        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
-        if (count > 0xFFFFFFFFu - total_frags) return 0;
-        total_frags += count;
-    }
-    idx = 0;
-    for (i = 0; i < n; ++i) {
-        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
+    u32 i;
+    for (i = 0; i < l->nblocks; i++) mb_var32(b, l->blockvol[i]);
+    for (i = 0; i < l->nblocks; i++) mb_var64(b, l->blockoff[i]);
+    return 1;
+}
+
+static int build_modern_frags_layout(MBuf *b, u32 nfiles,
+                                     const RkOutLayout *l, u32 *out_total)
+{
+    u32 i, g = 0, prev_block = 0;
+    if (l->nfrags > 0xFFFFFFFFu) return 0;
+    for (i = 0; i < nfiles; ++i) {
+        u32 start = g, count, c;
+        while (g < l->nfrags && l->frags[g].file == i) ++g;
+        count = g - start;
+        if (count == 0u) return 0;
         mb_var32(b, i == 0 ? 0 : 1);
         for (c = 0; c < count; ++c) {
-            mb_var32(b, idx++);
-            if (c + 1u == count) {
+            mb_var32(b, start + c);
+            if (c + 1u == count)
                 mb_var32(b, 0);
-            } else {
-                U64 sz;
-                sz.lo = chunks[i].sizes[c];
-                sz.hi = 0;
-                mb_var64(b, sz);
-            }
+            else
+                mb_var64(b, l->frags[start + c].size);
         }
     }
-    for (i = 0; i < n; ++i) {
-        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
-        for (c = 0; c < count; ++c) {
-            u32 delta = (i == prev_block && !first_block) ? 0u :
-                        (i == 0 ? 0u : 1u);
-            mb_var32(b, delta);
-            prev_block = i;
-            first_block = 0;
+    if (g != l->nfrags) return 0;
+    for (g = 0; g < l->nfrags; ++g) {
+        u32 blk = l->frags[g].block;
+        u32 delta;
+        if (g == 0)
+            delta = blk;
+        else {
+            if (blk < prev_block) return 0;
+            delta = blk - prev_block;
+        }
+        mb_var32(b, delta);
+        prev_block = blk;
+    }
+    for (g = 0; g < l->nfrags; g += 2u) mb_putc(b, 0);
+    for (g = 0; g < l->nfrags; ++g)
+        mb_var64(b, l->frags[g].size);
+    for (g = 0; g < l->nfrags; ++g) {
+        if (!u64_is_zero(l->frags[g].size)) {
+            u32 crc = l->frags[g].crc;
+            mb_putc(b, (int)(crc & 0xFFu));
+            mb_putc(b, (int)((crc >> 8) & 0xFFu));
+            mb_putc(b, (int)((crc >> 16) & 0xFFu));
+            mb_putc(b, (int)((crc >> 24) & 0xFFu));
         }
     }
-    for (i = 0; i < total_frags; i += 2u) mb_putc(b, 0);
-    for (i = 0; i < n; ++i) {
-        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
-        for (c = 0; c < count; ++c) {
-            U64 sz;
-            if (chunks && chunks[i].count) {
-                sz.lo = chunks[i].sizes[c];
-                sz.hi = 0;
-            } else {
-                sz = files[i].size;
-            }
-            mb_var64(b, sz);
-        }
-    }
-    for (i = 0; i < n; ++i) {
-        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
-        for (c = 0; c < count; ++c) {
-            U64 sz;
-            u32 crc;
-            if (chunks && chunks[i].count) {
-                sz.lo = chunks[i].sizes[c];
-                sz.hi = 0;
-                crc = chunks[i].crcs[c];
-            } else {
-                sz = files[i].size;
-                crc = files[i].crc;
-            }
-            if (!u64_is_zero(sz)) {
-                mb_putc(b, (int)(crc & 0xFFu));
-                mb_putc(b, (int)((crc >> 8) & 0xFFu));
-                mb_putc(b, (int)((crc >> 16) & 0xFFu));
-                mb_putc(b, (int)((crc >> 24) & 0xFFu));
-            }
-        }
-    }
-    if (out_total) *out_total = total_frags;
+    if (out_total) *out_total = l->nfrags;
     return 1;
 }
 
@@ -2529,10 +2693,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
 {
     RkVolWriter vw;
     RkFile *files = 0;
-    u8 **payloads = 0;
-    u32 *payload_lens = 0;
-    u32 *blockvol = 0;
-    U64 *blockoff = 0;
+    RkOutLayout layout;
     u32 i;
     int argi;
     int ok = 0;
@@ -2550,10 +2711,11 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     u32 body_len = 68;
     u32 cd_flags = 0x100;
     U64 cd_size_pos;
-    LegacyChunkList *chunk_lists = 0;
     u32 total_frags = 0;
+    u32 block_size = opts ? opts->block_size : 0u;
 
     memset(&vw, 0, sizeof(vw));
+    rk_layout_init(&layout);
     memset(&cipher, 0, sizeof(cipher));
     mb_init(&bblk);
     mb_init(&bfrag);
@@ -2602,15 +2764,6 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * nfiles);
     memset(files, 0, sizeof(RkFile) * nfiles);
-    payloads = (u8**)xmalloc(sizeof(u8*) * nfiles);
-    memset(payloads, 0, sizeof(u8*) * nfiles);
-    payload_lens = (u32*)xmalloc(sizeof(u32) * nfiles);
-    blockvol = (u32*)xmalloc(sizeof(u32) * nfiles);
-    blockoff = (U64*)xmalloc(sizeof(U64) * nfiles);
-    chunk_lists = (LegacyChunkList*)xmalloc(sizeof(LegacyChunkList) *
-                                            (nfiles ? nfiles : 1));
-    memset(blockoff, 0, sizeof(U64) * nfiles);
-    memset(chunk_lists, 0, sizeof(LegacyChunkList) * (nfiles ? nfiles : 1));
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
@@ -2683,94 +2836,129 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
 
     for (i = 0; i < (u32)nfiles; i++) {
         FILE *in;
-        RkCrc crc;
         u32 fsz = files[i].size.lo;
-        u8 *raw;
-        u8 *payload;
-        u32 plen = 0;
+        u32 offset = 0;
+
         in = rk_fopen(names[i], "rb");
         if (!in) {
             fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]);
             goto done;
         }
-        raw = (u8*)xmalloc(fsz ? fsz : 1);
-        if (fsz && fread(raw, 1, fsz, in) != fsz) {
-            fclose(in);
-            free(raw);
-            fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
-            goto done;
-        }
-        fclose(in);
-        crc_init(&crc);
-        crc_update(&crc, raw, fsz);
-        files[i].crc = crc_final(&crc);
-        if (legacy)
-            payload = make_legacy_block_payload(method, raw, fsz, opts,
-                                                &chunk_lists[i], &plen);
-        else
-            payload = make_block_payload(method, raw, fsz, opts,
-                                         &chunk_lists[i], &plen);
-        free(raw);
-        if (!payload) {
-            fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n",
-                    names[i], method);
-            goto done;
-        }
-        if (do_enc) {
-            u32 elen = 0;
-            u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
-            free(payload);
-            if (!enc) {
-                fprintf(stderr, "rkarc: encryption failed\n");
+        do {
+            u32 rsz;
+            u8 *raw;
+            u8 *payload;
+            u32 plen = 0;
+            u32 range_crc;
+            RkCrc crc;
+            LegacyChunkList chunks;
+            long pos;
+            u32 block_idx;
+            U64 boff;
+
+            if (fsz == 0u)
+                rsz = 0u;
+            else
+                rsz = rk_next_block_size(fsz - offset, block_size);
+            raw = (u8*)xmalloc(rsz ? rsz : 1);
+            if (rsz && fread(raw, 1, rsz, in) != rsz) {
+                free(raw);
+                fclose(in);
+                fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
                 goto done;
             }
-            payload = enc;
-            plen = elen;
-        }
-        payloads[i] = payload;
-        payload_lens[i] = plen;
-        if (!vw_prepare_stream(&vw, do_enc)) {
-            fprintf(stderr, "rkarc: write error\n");
-            goto done;
-        }
-        blockvol[i] = vw.index;
-        blockoff[i].lo = (u32)(ftell(vw.f) - (long)vw.base.lo);
-        blockoff[i].hi = 0;
-        if (!vw_write_stream(&vw, payload, plen,
-                             do_enc ? 0xB0u : 0xA0u, do_enc)) {
-            fprintf(stderr, "rkarc: write error\n");
-            goto done;
-        }
-        free(payload);
-        payloads[i] = 0;
+            crc_init(&crc);
+            crc_update(&crc, raw, rsz);
+            range_crc = crc_final(&crc);
+            memset(&chunks, 0, sizeof(chunks));
+            if (legacy)
+                payload = make_legacy_block_payload(method, raw, rsz, opts,
+                                                    &chunks, &plen);
+            else
+                payload = make_block_payload(method, raw, rsz, opts,
+                                             &chunks, &plen);
+            free(raw);
+            if (!payload) {
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fprintf(stderr,
+                        "rkarc: compression failed for '%s' (method %d)\n",
+                        names[i], method);
+                goto done;
+            }
+            if (do_enc) {
+                u32 elen = 0;
+                u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
+                free(payload);
+                if (!enc) {
+                    legacy_chunk_list_free(&chunks);
+                    fclose(in);
+                    fprintf(stderr, "rkarc: encryption failed\n");
+                    goto done;
+                }
+                payload = enc;
+                plen = elen;
+            }
+            if (!vw_prepare_stream(&vw, do_enc)) {
+                free(payload);
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            pos = ftell(vw.f);
+            if (pos < 0) {
+                free(payload);
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            boff = rk_u64((u32)(pos - (long)vw.base.lo));
+            block_idx = layout.nblocks;
+            if (!rk_layout_add_block(&layout, vw.index, boff) ||
+                !rk_layout_add_block_frags(&layout, i, offset, rsz,
+                                           block_idx, &chunks, range_crc)) {
+                free(payload);
+                legacy_chunk_list_free(&chunks);
+                fclose(in);
+                fprintf(stderr, "rkarc: metadata too large\n");
+                goto done;
+            }
+            legacy_chunk_list_free(&chunks);
+            if (!vw_write_stream(&vw, payload, plen,
+                                 do_enc ? 0xB0u : 0xA0u, do_enc)) {
+                free(payload);
+                fclose(in);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            free(payload);
+            offset += rsz;
+        } while (fsz != 0u && offset < fsz);
+        fclose(in);
     }
 
     if (legacy) {
-        total_frags = 0;
-        for (i = 0; i < (u32)nfiles; ++i)
-            total_frags += chunk_lists[i].count ? chunk_lists[i].count : 1u;
-        if (!build_legacy_blocks_mbuf(&bblk, blockvol, blockoff, (u32)nfiles) ||
-            !build_legacy_frags_mbuf(&bfrag, files, (u32)nfiles, chunk_lists,
-                                     &total_frags) ||
+        if (!build_legacy_blocks_mbuf(&bblk, layout.blockvol, layout.blockoff,
+                                      layout.nblocks) ||
+            !build_legacy_frags_layout(&bfrag, &layout, &total_frags) ||
             !build_legacy_files_mbuf(&bfile, files, (u32)nfiles)) {
             fprintf(stderr, "rkarc: metadata too large\n");
             goto done;
         }
     } else {
-    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bblk, blockvol[i]);
-    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bblk, blockoff[i]);
-
-    if (!build_modern_frags_mbuf(&bfrag, files, (u32)nfiles, chunk_lists,
-                                 &total_frags)) {
-        fprintf(stderr, "rkarc: metadata too large\n");
-        goto done;
-    }
-
-    for (i = 0; i < (u32)nfiles; i++)
-        mb_putmem(&bfile, files[i].name, (u32)strlen(files[i].name) + 1u);
-    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfile, files[i].attr);
-    for (i = 0; i < (u32)nfiles; i++) mb_putmem(&bfile, files[i].t4, 4);
-    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfile, files[i].size);
+        if (!build_modern_blocks_layout(&bblk, &layout) ||
+            !build_modern_frags_layout(&bfrag, (u32)nfiles, &layout,
+                                       &total_frags)) {
+            fprintf(stderr, "rkarc: metadata too large\n");
+            goto done;
+        }
+        for (i = 0; i < (u32)nfiles; i++)
+            mb_putmem(&bfile, files[i].name, (u32)strlen(files[i].name) + 1u);
+        for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfile, files[i].attr);
+        for (i = 0; i < (u32)nfiles; i++) mb_putmem(&bfile, files[i].t4, 4);
+        for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfile, files[i].size);
     }
 
     if (!vw_write_section(&vw, &bblk, legacy ? 0xA2 : 0xC2,
@@ -2813,7 +3001,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     fput32le(vw.f, total_frags ? total_frags : (u32)nfiles);
     fput32le(vw.f, frags_vol);
     fput64le(vw.f, off_frags);
-    fput32le(vw.f, (u32)nfiles);
+    fput32le(vw.f, layout.nblocks);
     fput32le(vw.f, blocks_vol);
     fput64le(vw.f, off_blocks);
     fput32le(vw.f, cd_flags);
@@ -2873,17 +3061,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
 
 done:
     if (vw.f) fclose(vw.f);
-    if (payloads) {
-        for (i = 0; i < (u32)nfiles; i++) free(payloads[i]);
-        free(payloads);
-    }
-    free(payload_lens);
-    free(blockvol);
-    free(blockoff);
-    if (chunk_lists) {
-        for (i = 0; i < (u32)nfiles; ++i) legacy_chunk_list_free(&chunk_lists[i]);
-        free(chunk_lists);
-    }
+    rk_layout_free(&layout);
     mb_free(&bblk);
     mb_free(&bfrag);
     mb_free(&bfile);
@@ -2903,7 +3081,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
 {
     FILE *out;
     RkFile *files;
-    U64 *blockoff;
+    RkOutLayout layout;
     u32 i;
     int argi;
     U64 total_size;
@@ -2921,8 +3099,14 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     u8 verifier[20];
     u32 body_len = 68;
     u32 cd_flags = 0x100;
-    LegacyChunkList *chunk_lists = 0;
     u32 total_frags = 0;
+    u32 block_size = opts ? opts->block_size : 0u;
+    LegacyCreateOpts local_opts;
+
+    if (opts) local_opts = *opts;
+    else legacy_opts_init(&local_opts);
+    rk_apply_profile(legacy, &method, &local_opts);
+    opts = &local_opts;
 
     if (legacy) {
         if (method == 14) method = RK_METHOD_LEGACY_PPMD;
@@ -3012,12 +3196,8 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     }
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
-    blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
-    chunk_lists = (LegacyChunkList*)xmalloc(sizeof(LegacyChunkList) *
-                                            (nfiles ? nfiles : 1));
     memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
-    memset(chunk_lists, 0, sizeof(LegacyChunkList) *
-           (nfiles ? nfiles : 1));
+    rk_layout_init(&layout);
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
@@ -3119,109 +3299,167 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     fput32le(out, 0xDABBAD00u);
     fput32le(out, 4);
 
-    /* data blocks, one block per file */
+    /* data blocks, optionally split into bounded-size blocks per file */
     for (i = 0; i < (u32)nfiles; i++) {
         FILE *in;
-        RkCrc crc;
-        u8 buf[65536];
-        u32 payload_len;
-        u32 total_read = 0;
-        long pos;
-        crc_init(&crc);
-        if (method == 0 && !do_enc) {
-            if (ftell(out) < 0) { fclose(out); goto done; }
-            pos = ftell(out);
-            blockoff[i].lo = (u32)pos - base_offset.lo;
-            blockoff[i].hi = 0;
-            payload_len = files[i].size.lo + 2;
-            fputc(0xA0, out);
-            fput32le(out, payload_len);
-            fputc(0, out);
-            fputc(0, out);
-            in = rk_fopen(names[i], "rb");
-            if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
-            while (total_read < files[i].size.lo) {
-                u32 want = files[i].size.lo - total_read;
-                size_t got;
-                if (want > sizeof(buf)) want = sizeof(buf);
-                got = fread(buf, 1, want, in);
-                if (got != want) { fclose(in); fclose(out); fprintf(stderr, "rkarc: read error '%s'\n", names[i]); goto done; }
-                crc_update(&crc, buf, (u32)got);
-                if (fwrite(buf, 1, got, out) != got) { fclose(in); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done; }
-                total_read += (u32)got;
-            }
-            fclose(in);
-            files[i].crc = crc_final(&crc);
-            fput32le(out, payload_len);
-        } else {
-            u32 fsz = files[i].size.lo;
-            u8 *raw;
-            u8 *payload = 0;
-            int payload_alloc = 0;
-            in = rk_fopen(names[i], "rb");
-            if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
-            raw = (u8*)xmalloc(fsz ? fsz : 1);
-            if (fsz && fread(raw, 1, fsz, in) != fsz) {
-                fclose(in); free(raw); fclose(out);
-                fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
-                goto done;
-            }
-            fclose(in);
-            crc_update(&crc, raw, fsz);
-            files[i].crc = crc_final(&crc);
-            payload_len = 0;
-            if (method == 0) {
-                payload = (u8*)xmalloc(fsz + 2u);
-                if (payload) {
-                    payload[0] = 0; payload[1] = 0;
-                    if (fsz) memcpy(payload + 2, raw, fsz);
-                    payload_len = fsz + 2u;
-                    payload_alloc = 1;
-                }
-            } else if (method == 5) payload = pwcm_compress(raw, fsz, &payload_len);
-            else if (method >= 6 && method <= 9) payload = fpw_compress(method, raw, fsz, &payload_len);
-            else if (method == 11 || method == 12 || method == 15) payload = fast_compress(method, raw, fsz, &payload_len);
-            else if (method == 14) payload = modern_ppmd_text_payload(raw, fsz, opts,
-                                                                     &chunk_lists[i],
-                                                                     &payload_len);
-            free(raw);
-            if (!payload) {
-                fclose(out);
-                fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n", names[i], method);
-                goto done;
-            }
-            if (do_enc) {
-                u32 elen = 0;
-                u8 *enc = rk_encrypt_zeros(&cipher, payload, payload_len, &elen);
-                free(payload);
-                if (!enc) { fclose(out); fprintf(stderr, "rkarc: encryption failed\n"); goto done; }
-                payload = enc;
-                payload_len = elen;
-            }
-            (void)payload_alloc;
-            pos = ftell(out);
-            if (pos < 0) { free(payload); fclose(out); goto done; }
-            blockoff[i].lo = (u32)pos - base_offset.lo;
-            blockoff[i].hi = 0;
-            fputc(do_enc ? 0xB0 : 0xA0, out);
-            fput32le(out, payload_len);
-            if (payload_len && fwrite(payload, 1, payload_len, out) != payload_len) {
-                free(payload); fclose(out); fprintf(stderr, "rkarc: write error\n"); goto done;
-            }
-            fput32le(out, payload_len);
-            free(payload);
+        u32 fsz = files[i].size.lo;
+        u32 offset = 0;
+
+        in = rk_fopen(names[i], "rb");
+        if (!in) {
+            fclose(out);
+            fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]);
+            goto done;
         }
+        do {
+            u32 rsz;
+            u32 range_crc;
+            RkCrc crc;
+            long pos;
+            u32 block_idx;
+            U64 boff;
+
+            if (fsz == 0u)
+                rsz = 0u;
+            else
+                rsz = rk_next_block_size(fsz - offset, block_size);
+            pos = ftell(out);
+            if (pos < 0) {
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            boff = rk_u64((u32)pos - base_offset.lo);
+            block_idx = layout.nblocks;
+            if (method == 0 && !do_enc) {
+                u32 payload_len = rsz + 2u;
+                u8 buf[65536];
+                u32 left = rsz;
+                crc_init(&crc);
+                fputc(0xA0, out);
+                fput32le(out, payload_len);
+                fputc(0, out);
+                fputc(0, out);
+                while (left > 0u) {
+                    u32 want = left > (u32)sizeof(buf) ? (u32)sizeof(buf) : left;
+                    size_t got = fread(buf, 1, want, in);
+                    if (got != want) {
+                        fclose(in);
+                        fclose(out);
+                        fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
+                        goto done;
+                    }
+                    crc_update(&crc, buf, (u32)got);
+                    if (fwrite(buf, 1, got, out) != got) {
+                        fclose(in);
+                        fclose(out);
+                        fprintf(stderr, "rkarc: write error\n");
+                        goto done;
+                    }
+                    left -= (u32)got;
+                }
+                fput32le(out, payload_len);
+                range_crc = crc_final(&crc);
+                if (!rk_layout_add_block(&layout, 0u, boff) ||
+                    !rk_layout_add_block_frags(&layout, i, offset, rsz,
+                                               block_idx, 0, range_crc)) {
+                    fclose(in);
+                    fclose(out);
+                    fprintf(stderr, "rkarc: metadata too large\n");
+                    goto done;
+                }
+            } else {
+                u8 *raw;
+                u8 *payload;
+                u32 plen = 0;
+                LegacyChunkList chunks;
+
+                raw = (u8*)xmalloc(rsz ? rsz : 1);
+                if (rsz && fread(raw, 1, rsz, in) != rsz) {
+                    free(raw);
+                    fclose(in);
+                    fclose(out);
+                    fprintf(stderr, "rkarc: read error '%s'\n", names[i]);
+                    goto done;
+                }
+                crc_init(&crc);
+                crc_update(&crc, raw, rsz);
+                range_crc = crc_final(&crc);
+                memset(&chunks, 0, sizeof(chunks));
+                payload = make_block_payload(method, raw, rsz, opts,
+                                             &chunks, &plen);
+                free(raw);
+                if (!payload) {
+                    legacy_chunk_list_free(&chunks);
+                    fclose(in);
+                    fclose(out);
+                    fprintf(stderr,
+                            "rkarc: compression failed for '%s' (method %d)\n",
+                            names[i], method);
+                    goto done;
+                }
+                if (do_enc) {
+                    u32 elen = 0;
+                    u8 *enc = rk_encrypt_zeros(&cipher, payload, plen, &elen);
+                    free(payload);
+                    if (!enc) {
+                        legacy_chunk_list_free(&chunks);
+                        fclose(in);
+                        fclose(out);
+                        fprintf(stderr, "rkarc: encryption failed\n");
+                        goto done;
+                    }
+                    payload = enc;
+                    plen = elen;
+                }
+                if (!rk_layout_add_block(&layout, 0u, boff) ||
+                    !rk_layout_add_block_frags(&layout, i, offset, rsz,
+                                               block_idx, &chunks,
+                                               range_crc)) {
+                    free(payload);
+                    legacy_chunk_list_free(&chunks);
+                    fclose(in);
+                    fclose(out);
+                    fprintf(stderr, "rkarc: metadata too large\n");
+                    goto done;
+                }
+                legacy_chunk_list_free(&chunks);
+                fputc(do_enc ? 0xB0 : 0xA0, out);
+                fput32le(out, plen);
+                if (plen && fwrite(payload, 1, plen, out) != plen) {
+                    free(payload);
+                    fclose(in);
+                    fclose(out);
+                    fprintf(stderr, "rkarc: write error\n");
+                    goto done;
+                }
+                fput32le(out, plen);
+                free(payload);
+            }
+            if (ferror(out)) {
+                fclose(in);
+                fclose(out);
+                fprintf(stderr, "rkarc: write error\n");
+                goto done;
+            }
+            offset += rsz;
+        } while (fsz != 0u && offset < fsz);
+        fclose(in);
     }
 
     /* blocks metadata: for each block u32 field0, then for each u64 offset */
     mb_init(&bblk);
-    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bblk, 0);
-    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bblk, blockoff[i]);
+    if (!build_modern_blocks_layout(&bblk, &layout)) {
+        fclose(out);
+        fprintf(stderr, "rkarc: metadata too large\n");
+        goto done;
+    }
 
     /* fragments metadata */
     mb_init(&bfrag);
-    if (!build_modern_frags_mbuf(&bfrag, files, (u32)nfiles, chunk_lists,
-                                 &total_frags)) {
+    if (!build_modern_frags_layout(&bfrag, (u32)nfiles, &layout,
+                                   &total_frags)) {
         fclose(out);
         fprintf(stderr, "rkarc: metadata too large\n");
         goto done;
@@ -3269,7 +3507,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     fput32le(out, total_frags ? total_frags : (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_frags);
-    fput32le(out, (u32)nfiles);
+    fput32le(out, layout.nblocks);
     fput32le(out, 0);
     fput64le(out, off_blocks);
     fput32le(out, cd_flags);
@@ -3325,11 +3563,7 @@ done:
         for (argi = 0; argi < nfiles; argi++) free(files[argi].name);
         free(files);
     }
-    if (chunk_lists) {
-        for (i = 0; i < (u32)nfiles; i++) legacy_chunk_list_free(&chunk_lists[i]);
-        free(chunk_lists);
-    }
-    free(blockoff);
+    rk_layout_free(&layout);
     if (ok && !g_rk_quiet)
         printf("Created archive '%s' with %d file(s).\n", arcname, nfiles);
     return ok ? 0 : 1;
@@ -4901,6 +5135,47 @@ static int legacy_parse_option(int argc, char **argv, int *argi,
     const char *a = argv[*argi];
     const char *val = 0;
     int r;
+    if (!strcmp(a, "--no-block-split") || !strcmp(a, "--no-split")) {
+        o->block_size = 0;
+        (*argi)++;
+        return 1;
+    }
+    r = opt_take(argc, argv, argi, "-P", "--profile", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--compression-profile", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        int p = rk_profile_from_name(val);
+        if (p == RK_PROFILE_NONE) {
+            fprintf(stderr, "rkarc: unknown compression profile '%s'\n", val);
+            return -1;
+        }
+        o->profile = p;
+        return 1;
+    }
+    r = opt_take(argc, argv, argi, "-b", "--block-size", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--split-size", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--max-block-size", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--block-split", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        u32 v = 0;
+        if (!parse_volume_size(val, &v)) {
+            fprintf(stderr, "rkarc: invalid block size '%s'\n", val);
+            return -1;
+        }
+        o->block_size = v;
+        return 1;
+    }
     if (!strcmp(a, "--side-channel") ||
         !strcmp(a, "--text-side-channel") ||
         !strcmp(a, "--formatting")) {
@@ -4988,6 +5263,7 @@ static int legacy_parse_option(int argc, char **argv, int *argi,
         }
         o->ppmd_memory_mb = v;
         o->ppmd_model_opts = 1;
+        o->ppmd_memory_set = 1;
         return 1;
     }
     r = opt_take_long(argc, argv, argi, "--ppmd-order", &val);
@@ -5020,6 +5296,7 @@ static int legacy_parse_option(int argc, char **argv, int *argi,
         }
         o->ppmd_order = v;
         o->ppmd_model_opts = 1;
+        o->ppmd_order_set = 1;
         return 1;
     }
     return 0;
@@ -5105,6 +5382,7 @@ static int parse_modify_options(int argc, char **argv, int *argi,
                 return -1;
             }
             o->method_set = 1;
+            o->legacy_opts.method_set = 1;
             continue;
         }
         r = opt_take(argc, argv, argi, "-e", "--encrypt", &val);
@@ -6112,6 +6390,15 @@ static void usage(void)
         "Ciphers: square (1), rijndael-128/aes (2), rijndael-192 (3),\n"
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
     fprintf(stderr,
+        "Compression profiles (-P/--profile/--compression-profile):\n"
+        "         store, fast, normal, high, max (aliases fastest, mobile, rolz,\n"
+        "         maximum, best).  Modern: 0, 11, 15, 14(32MiB/order12),\n"
+        "         14(128MiB/order16); legacy: 0, ROLZ, ROLZ, PPMD, PPMZ.\n"
+        "Block splitting:\n"
+        "         -b/--block-size/--split-size/--max-block-size/--block-split <bytes>[k|m]\n"
+        "         split each input file into independent data blocks of at most\n"
+        "         this size (0 or --no-block-split/--no-split = one block/file)\n");
+    fprintf(stderr,
         "Text wrapper creation options:\n"
         "         --legacy-text <2|3|4>   legacy raw-text outer type (English/German/Russian)\n"
         "         --text-outer <2|3|4>    outer type for --legacy text or modern -m 14\n"
@@ -6194,6 +6481,7 @@ static int rk_main(int argc, char **argv)
             if (r > 0) {
                 method = parse_method(val);
                 if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", val); return 1; }
+                legacy_opts.method_set = 1;
                 continue;
             }
             r = opt_take(argc, argv, &argi, "-e", "--encrypt", &val);
@@ -6274,6 +6562,7 @@ static int rk_main(int argc, char **argv)
             if (r > 0) {
                 method = parse_method(val);
                 if (method < 0) { fprintf(stderr, "rkarc: unknown method '%s'\n", val); return 1; }
+                legacy_opts.method_set = 1;
                 continue;
             }
             r = opt_take(argc, argv, &argi, "-e", "--encrypt", &val);

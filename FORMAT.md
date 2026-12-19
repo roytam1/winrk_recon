@@ -585,6 +585,16 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
 - Stored and compressed fragment records write the fragment size in the
   `field24` slot and the real WinRK CRC-32; the block, fragment and file
   fields shrink to the minimum big-endian widths needed for the value.
+- Higher-level compression profiles are exposed by `rkarc` as CLI presets
+  (`store`, `fast`, `normal`, `high`, `max`) selecting the method and
+  method-14 memory/order defaults described above; the container carries no
+  profile field.  `--block-size` splits an input file into consecutive
+  fragments, each compressed as its own data block (or wrapper-fragment
+  group) and referenced by explicit block/fragment metadata; block and
+  fragment counts in the CD header then exceed the file count.  This uses
+  the existing multi-block/multi-fragment layout and is compatible with
+  modern and legacy containers, encryption, multi-volume splitting, SFX
+  wrappers and staged modification/rebuild.
 - `append`, `update`, `delete` and `rename` operate on regular final `.rk`
   files and SFX `.exe` volume-0 files by extracting all members into a
   temporary staging directory, applying the changes, and rebuilding the
