@@ -94,6 +94,19 @@ created with:
 Legacy text-wrapper side-channel formatting streams (`flags` bit 0 complex
 branch) remain read-only.
 
+Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
+
+- `--text-outer <2|3|4>`: text wrapper outer type (default `2`);
+- `--charset <ranges>` (alias `--legacy-charset`): custom charset ranges,
+  using the matching outer-type `.rkdict` dictionary;
+- `--ppmd-memory <1..1024>`: model memory in MiB (default `20`);
+- `--ppmd-order <1..16>`: model order (default `12`).
+
+If no custom charset is specified and the matching dictionary is available,
+method-14 creation automatically uses the legacy-style `0x80..0xff` custom
+charset and dictionary stream. Fragment descriptors and complex formatting
+side streams remain legacy/read-only options for method-14 creation.
+
 Examples:
 
 ```

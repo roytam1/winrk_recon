@@ -229,6 +229,87 @@ def test_create_roundtrip():
             )
 
 
+def test_method14_options():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        text = t / "mixed.txt"
+        text.write_bytes(
+            bytes(range(0x70, 0x100)) * 2
+            + b"Hello, world! Modern method14 profile; punctuation.\r\n" * 10
+        )
+        arc = t / "m14opts.rk"
+        res = run([
+            "create", "-m", "14", "--ppmd-memory", "8", "--ppmd-order", "8",
+            "--text-outer", "3", "--charset", "80-ff", arc, text,
+        ])
+        out = t / "out"
+        ext = run(["extract", arc, out])
+        data = arc.read_bytes() if arc.exists() else b""
+        payload = b""
+        if len(data) >= 18:
+            ln = int.from_bytes(data[14:18], "little")
+            payload = data[18:18 + ln]
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and same_file(find_one(out, "mixed.txt"), text)
+            and len(payload) >= 13
+            and int.from_bytes(payload[0:2], "little") == 3
+            and payload[2] == 14
+            and int.from_bytes(payload[3:5], "little") == 0x1C07
+            and payload[5] == 0x0A
+            and int.from_bytes(payload[6:10], "little") == 1
+            and payload[10] == 0
+            and payload[11:13] == b"\x80\x00",
+            "method14 profile/outer/charset header",
+        )
+
+        # Defaults remain outer type 2, order 12, 20 MiB, and custom charset
+        # metadata when the matching dictionary is available.
+        arc_def = t / "m14def.rk"
+        res_def = run(["create", "-m", "14", arc_def, text])
+        out_def = t / "out_def"
+        ext_def = run(["extract", arc_def, out_def])
+        check(
+            res_def.returncode == 0 and ext_def.returncode == 0
+            and same_file(find_one(out_def, "mixed.txt"), text),
+            "method14 default profile",
+        )
+
+        # Multi-volume path uses the same model/profile options.
+        arc_mv = t / "m14mv.rk"
+        res_mv = run([
+            "create", "-m", "14", "--ppmd-memory", "8", "--ppmd-order", "6",
+            "--text-outer", "4", "--charset", "80-ff", "-v", "800",
+            arc_mv, text,
+        ])
+        out_mv = t / "out_mv"
+        ext_mv = run(["extract", arc_mv, out_mv])
+        check(
+            res_mv.returncode == 0 and ext_mv.returncode == 0
+            and same_file(find_one(out_mv, "mixed.txt"), text),
+            "method14 multi-volume profile/outer/charset",
+        )
+
+        bad_order = run([
+            "create", "-m", "14", "--ppmd-order", "17", t / "bad1.rk", text,
+        ])
+        bad_mem = run([
+            "create", "-m", "14", "--ppmd-memory", "0", t / "bad2.rk", text,
+        ])
+        bad_method = run([
+            "create", "-m", "11", "--ppmd-order", "8", t / "bad3.rk", text,
+        ])
+        bad_frag = run([
+            "create", "-m", "14", "--text-outer", "2",
+            "--text-fragment", "0x00", t / "bad4.rk", text,
+        ])
+        check(
+            bad_order.returncode != 0 and bad_mem.returncode != 0
+            and bad_method.returncode != 0 and bad_frag.returncode != 0,
+            "reject invalid method14 options",
+        )
+
+
 def test_encrypted_roundtrip():
     for cipher in CIPHERS:
         with tempfile.TemporaryDirectory() as td:
@@ -887,6 +968,7 @@ def main():
     test_multivolume_samples()
     test_multivolume_create()
     test_create_roundtrip()
+    test_method14_options()
     test_encrypted_roundtrip()
     test_legacy_create()
     test_legacy_text_wrapper()

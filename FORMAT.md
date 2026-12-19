@@ -103,10 +103,13 @@ indicates compressed), followed by counts/stream lengths and optional
 side-channel bytes, then two auxiliary-stream byte counts. The main PPMdJ
 stream follows the optional side streams. `rkarc` reads the full wrapper
 layout (multi-fragment, side-channel streams, custom charsets and embedded
-`.rkdict` dictionaries). Modern method-14 creation emits a single-fragment
-outer-type-2 English raw-text stream; legacy creation supports outer types
-`2`/`3`/`4` raw-text wrappers with descriptor bytes and custom charset
-metadata (`--legacy-text`, `--legacy-text-fragment`, `--legacy-charset`).
+`.rkdict` dictionaries). Modern method-14 creation emits a single-fragment raw-text stream and
+supports selecting outer type `2`/`3`/`4`, model memory/order, and custom
+charset metadata with `--text-outer`, `--ppmd-memory`, `--ppmd-order`, and
+`--charset`; the selected outer type loads the matching embedded language
+dictionary. Legacy creation supports outer types `2`/`3`/`4` raw-text
+wrappers with descriptor bytes and custom charset metadata
+(`--legacy-text`, `--legacy-text-fragment`, `--legacy-charset`).
 Side-channel stream creation (flags bit 0) is not implemented.
 
 ### Metadata section frames
@@ -465,6 +468,10 @@ side-channel formatting streams, and the main PPMdJ arithmetic stream.
 External `.rkdict` dictionaries and custom charsets are supported; dictionary
 lookup checks the explicit directory set by `ppmd_text_set_dict_dir`,
 `RKARC_DICT_DIR`, the current directory, and the executable directory.
+Method-14 creation supports configurable model memory/order and text wrapper
+outer type `2`/`3`/`4`; the packed header uses 1 MiB memory units and order
+`1..16`, while the selection of matching `.rkdict` / default custom charset
+follows the outer type.
 
 ### Legacy WinRK 1.14 codecs and container (read/write support)
 

@@ -32,6 +32,17 @@ extern unsigned char *fpw_compress(int method, const unsigned char *in,
                                    unsigned int inlen, unsigned int *outlen);
 extern unsigned char *ppmd_text_compress(const unsigned char *in,
                                          unsigned int inlen, unsigned int *outlen);
+extern unsigned char *ppmd_text_compress_ex(const unsigned char *in,
+                                            unsigned int inlen,
+                                            unsigned int memory_mb,
+                                            unsigned int order,
+                                            unsigned int outer,
+                                            const unsigned char *custom,
+                                            unsigned int custom_count,
+                                            const unsigned char *range_meta,
+                                            unsigned int range_meta_len,
+                                            int range_open_end,
+                                            unsigned int *outlen);
 extern unsigned char *winrk_text_encode_tokens(const unsigned char *in,
                                                unsigned int inlen,
                                                unsigned int outer,
@@ -643,6 +654,9 @@ typedef struct {
     int range_open_end;   /* last range encoded as end=0 (through 0xFF) */
     u8 frags[LEGACY_MAX_FRAGS];
     u32 frag_count;
+    u32 ppmd_memory_mb;   /* modern method 14 profile; 0 = default 20 MiB */
+    u32 ppmd_order;       /* modern method 14 profile; 0 = default 12 */
+    int ppmd_model_opts;  /* --ppmd-memory/--ppmd-order were supplied */
 } LegacyCreateOpts;
 
 static void legacy_opts_init(LegacyCreateOpts *o)
@@ -1398,7 +1412,37 @@ static int parse_volume_size(const char *s, u32 *out)
     return 1;
 }
 
-static u8 *make_block_payload(int method, const u8 *raw, u32 fsz, u32 *outlen)
+static u8 *modern_ppmd_text_payload(const u8 *raw, u32 fsz,
+                                    const LegacyCreateOpts *opts,
+                                    u32 *outlen)
+{
+    u32 memory_mb = 20u;
+    u32 order = 12u;
+    u32 outer = 2u;
+    const u8 *custom = 0;
+    u32 custom_count = 0;
+    const u8 *meta = 0;
+    u32 meta_len = 0;
+    int open_end = 1;
+    if (opts) {
+        if (opts->ppmd_memory_mb) memory_mb = opts->ppmd_memory_mb;
+        if (opts->ppmd_order) order = opts->ppmd_order;
+        if (opts->text_outer) outer = (u32)opts->text_outer;
+        if (opts->custom_count) {
+            custom = opts->custom;
+            custom_count = opts->custom_count;
+            meta = opts->range_meta;
+            meta_len = opts->range_meta_len;
+            open_end = opts->range_open_end;
+        }
+    }
+    return ppmd_text_compress_ex(raw, fsz, memory_mb, order, outer,
+                                 custom, custom_count, meta, meta_len,
+                                 open_end, outlen);
+}
+
+static u8 *make_block_payload(int method, const u8 *raw, u32 fsz,
+                              const LegacyCreateOpts *opts, u32 *outlen)
 {
     u8 *p;
     *outlen = 0;
@@ -1412,7 +1456,7 @@ static u8 *make_block_payload(int method, const u8 *raw, u32 fsz, u32 *outlen)
     if (method == 5) return pwcm_compress(raw, fsz, outlen);
     if (method >= 6 && method <= 9) return fpw_compress(method, raw, fsz, outlen);
     if (method == 11 || method == 12 || method == 15) return fast_compress(method, raw, fsz, outlen);
-    if (method == 14) return ppmd_text_compress(raw, fsz, outlen);
+    if (method == 14) return modern_ppmd_text_payload(raw, fsz, opts, outlen);
     return 0;
 }
 
@@ -1990,7 +2034,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         if (legacy)
             payload = make_legacy_block_payload(method, raw, fsz, opts, &plen);
         else
-            payload = make_block_payload(method, raw, fsz, &plen);
+            payload = make_block_payload(method, raw, fsz, opts, &plen);
         free(raw);
         if (!payload) {
             fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n",
@@ -2220,22 +2264,35 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
         fprintf(stderr, "rkarc: legacy compression methods require --legacy\n");
         return 1;
     }
+    if (opts && opts->ppmd_model_opts) {
+        if (legacy || method != 14) {
+            fprintf(stderr, "rkarc: --ppmd-memory/--ppmd-order require modern method 14\n");
+            return 1;
+        }
+    }
     if (opts && opts->used) {
         if (!legacy) {
-            fprintf(stderr, "rkarc: legacy text options require --legacy\n");
-            return 1;
-        }
-        if (!opts->text_outer) {
-            fprintf(stderr, "rkarc: charset/fragment/punctuation options require --legacy-text\n");
-            return 1;
-        }
-        if (method == 0 || (method != RK_METHOD_LEGACY_ROLZ &&
-                            method != RK_METHOD_LEGACY_BSLSB &&
-                            method != RK_METHOD_LEGACY_BSMSB &&
-                            method != RK_METHOD_LEGACY_PPMD &&
-                            method != RK_METHOD_LEGACY_PPMZ)) {
-            fprintf(stderr, "rkarc: --legacy-text requires a compressed legacy method\n");
-            return 1;
+            if (method != 14) {
+                fprintf(stderr, "rkarc: legacy text options require --legacy\n");
+                return 1;
+            }
+            if (opts->frag_count) {
+                fprintf(stderr, "rkarc: text fragment descriptors require --legacy\n");
+                return 1;
+            }
+        } else {
+            if (!opts->text_outer) {
+                fprintf(stderr, "rkarc: charset/fragment/punctuation options require --legacy-text\n");
+                return 1;
+            }
+            if (method == 0 || (method != RK_METHOD_LEGACY_ROLZ &&
+                                method != RK_METHOD_LEGACY_BSLSB &&
+                                method != RK_METHOD_LEGACY_BSMSB &&
+                                method != RK_METHOD_LEGACY_PPMD &&
+                                method != RK_METHOD_LEGACY_PPMZ)) {
+                fprintf(stderr, "rkarc: --legacy-text requires a compressed legacy method\n");
+                return 1;
+            }
         }
     }
     if (volume_size > 0 && nfiles > 0) {
@@ -2440,7 +2497,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             } else if (method == 5) payload = pwcm_compress(raw, fsz, &payload_len);
             else if (method >= 6 && method <= 9) payload = fpw_compress(method, raw, fsz, &payload_len);
             else if (method == 11 || method == 12 || method == 15) payload = fast_compress(method, raw, fsz, &payload_len);
-            else if (method == 14) payload = ppmd_text_compress(raw, fsz, &payload_len);
+            else if (method == 14) payload = modern_ppmd_text_payload(raw, fsz, opts, &payload_len);
             free(raw);
             if (!payload) {
                 fclose(out);
@@ -4132,6 +4189,70 @@ static int legacy_parse_option(int argc, char **argv, int *argi,
         o->used = 1;
         return 1;
     }
+    r = opt_take_long(argc, argv, argi, "--ppmd-memory", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--ppmdj-memory", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        u32 v = 0;
+        const char *p = val;
+        int any = 0;
+        while (*p) {
+            if (*p < '0' || *p > '9') {
+                fprintf(stderr, "rkarc: invalid PPMd memory size '%s'\n", val);
+                return -1;
+            }
+            v = v * 10u + (u32)(*p - '0');
+            if (v > 1024u) {
+                fprintf(stderr, "rkarc: PPMd memory must be 1..1024 MiB\n");
+                return -1;
+            }
+            any = 1;
+            ++p;
+        }
+        if (!any || v < 1u) {
+            fprintf(stderr, "rkarc: PPMd memory must be 1..1024 MiB\n");
+            return -1;
+        }
+        o->ppmd_memory_mb = v;
+        o->ppmd_model_opts = 1;
+        return 1;
+    }
+    r = opt_take_long(argc, argv, argi, "--ppmd-order", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--ppmdj-order", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        u32 v = 0;
+        const char *p = val;
+        int any = 0;
+        while (*p) {
+            if (*p < '0' || *p > '9') {
+                fprintf(stderr, "rkarc: invalid PPMd order '%s'\n", val);
+                return -1;
+            }
+            v = v * 10u + (u32)(*p - '0');
+            if (v > 16u) {
+                fprintf(stderr, "rkarc: PPMd order must be 1..16\n");
+                return -1;
+            }
+            any = 1;
+            ++p;
+        }
+        if (!any || v < 1u) {
+            fprintf(stderr, "rkarc: PPMd order must be 1..16\n");
+            return -1;
+        }
+        o->ppmd_order = v;
+        o->ppmd_model_opts = 1;
+        return 1;
+    }
     return 0;
 }
 
@@ -4162,10 +4283,15 @@ static void usage(void)
         "Ciphers: square (1), rijndael-128/aes (2), rijndael-192 (3),\n"
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
     fprintf(stderr,
-        "Legacy text wrapper creation (with --legacy and compressed -m):\n"
-        "         --legacy-text <2|3|4>   outer wrapper type (English/German/Russian)\n"
+        "Text wrapper creation options:\n"
+        "         --legacy-text <2|3|4>   legacy raw-text outer type (English/German/Russian)\n"
+        "         --text-outer <2|3|4>    outer type for --legacy text or modern -m 14\n"
         "         --legacy-charset <ranges>  hex byte ranges, e.g. 80-ff,c0-d6\n"
-        "         --legacy-text-fragment <byte>  descriptor (0x00 or 0x80, repeatable)\n");
+        "         --charset <ranges>      alias also accepted for modern -m 14\n"
+        "         --legacy-text-fragment <byte>  legacy descriptor (0x00 or 0x80, repeatable)\n");
+    fprintf(stderr,
+        "         --ppmd-memory <1..1024> modern method 14 model memory in MiB (default 20)\n"
+        "         --ppmd-order <1..16>    modern method 14 model order (default 12)\n");
     fprintf(stderr,
         "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
         "         -m/--method <method>, -v/--volume-size <bytes>[k|m],\n"

@@ -3451,36 +3451,77 @@ unsigned char *winrk_text_encode_tokens(const unsigned char *in,
     return e.buf;
 }
 
-unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
-                                  unsigned int *outlen)
+unsigned char *ppmd_text_compress_ex(const unsigned char *in,
+                                     unsigned int inlen,
+                                     unsigned int memory_mb,
+                                     unsigned int order_req,
+                                     unsigned int outer,
+                                     const unsigned char *custom_in,
+                                     unsigned int custom_in_count,
+                                     const unsigned char *range_meta_in,
+                                     unsigned int range_meta_len_in,
+                                     int range_open_end_in,
+                                     unsigned int *outlen)
 {
     Ppm st;
     PpmEnc enc;
     EncTxt et;
-    PpmDict *dict;
-    u8 custom[128];
+    PpmDict *dict = 0;
+    u8 custom_buf[256];
+    u8 local_meta[2];
+    const u8 *custom = 0;
+    u32 custom_count = 0;
+    const u8 *range_meta = 0;
+    u32 range_meta_len = 0;
+    int range_open_end = 0;
     u8 flags;
-    u32 custom_count;
     u8 *payload = 0;
     u8 *wp;
     u32 i;
     u32 cap;
+    u32 meta_bytes;
     u32 stream_len;
-    u32 mem_mb = 20u;
-    int order = 12;
+    u32 mem_mb = memory_mb;
+    int order = (int)order_req;
     u32 header16;
 
     if (!outlen) return 0;
     *outlen = 0;
     if (!in && inlen != 0) return 0;
+    if (outer < 2u || outer > 4u) return 0;
+    if (mem_mb < 1u || mem_mb > 1024u) return 0;
+    if (order < 1 || order > 16) return 0;
 
-    dict = dict_get(0);
     flags = 0x02u;
-    custom_count = 0;
-    if (dict && dict->loaded) {
+    if (custom_in_count != 0u || range_meta_len_in != 0u) {
+        if (custom_in_count > 256u || !range_meta_in ||
+            range_meta_len_in == 0u)
+            return 0;
+        dict = dict_get((int)outer - 2);
+        if (!dict || !dict->loaded) return 0;
+        if (custom_in_count != 0u)
+            memcpy(custom_buf, custom_in, (size_t)custom_in_count);
+        custom = custom_buf;
+        custom_count = custom_in_count;
+        range_meta = range_meta_in;
+        range_meta_len = range_meta_len_in;
+        range_open_end = range_open_end_in ? 1 : 0;
         flags = 0x0Au; /* custom charset + dictionary, raw text branch */
-        custom_count = 128u;
-        for (i = 0; i < 128u; ++i) custom[i] = (u8)(0x80u + i);
+    } else {
+        dict = dict_get((int)outer - 2);
+        if (dict && dict->loaded) {
+            flags = 0x0Au; /* custom charset + dictionary, raw text branch */
+            custom_count = 128u;
+            for (i = 0; i < 128u; ++i) custom_buf[i] = (u8)(0x80u + i);
+            custom = custom_buf;
+            local_meta[0] = 0x80u;
+            local_meta[1] = 0x00u;
+            range_meta = local_meta;
+            range_meta_len = 2u;
+            range_open_end = 1;
+        } else {
+            dict = 0;
+        }
     }
 
     memset(&st, 0, sizeof(st));
@@ -3494,7 +3535,7 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
     enc.low = 0;
     enc.range = 0xFFFFFFFFu;
 
-    enc_txt_init(&et, flags, 2u, custom, custom_count, dict);
+    enc_txt_init(&et, flags, outer, custom, custom_count, dict);
     for (i = 0; i < inlen; ++i) {
         if (!enc_text_put(&et, &st, &enc, in[i])) goto fail_state;
     }
@@ -3504,26 +3545,42 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
     if (!enc_eof(&st, &enc)) goto fail_state;
     enc_flush(&enc);
     ppmd_free(&st);
-    if (enc.fail || !enc.buf || enc.len > 0xFFFFFFFFu - 64u) {
+    if (enc.fail || !enc.buf) {
         if (enc.buf) free(enc.buf);
         return 0;
     }
     stream_len = enc.len;
+    meta_bytes = 0;
+    if (flags & 8u) {
+        meta_bytes = range_meta_len + (range_open_end ? 0u : 1u);
+        if (range_meta_len == 0u ||
+            range_meta_len > 0xFFFFFFFFu - (range_open_end ? 0u : 1u)) {
+            free(enc.buf);
+            return 0;
+        }
+    }
+    if (stream_len > 0xFFFFFFFFu - 64u - meta_bytes) {
+        free(enc.buf);
+        return 0;
+    }
 
     header16 = (u32)((order - 1) << 10) | (mem_mb - 1u);
-    cap = stream_len + 64u;
+    cap = stream_len + 64u + meta_bytes;
     payload = (u8 *)malloc((size_t)cap);
     if (!payload) { free(enc.buf); return 0; }
     wp = payload;
-    wr16le(&wp, 2u);                 /* outer block type 2 (English/text) */
+    wr16le(&wp, (u16)outer);         /* outer block type: 2/3/4 text */
     wr8(&wp, 14u);                   /* inner method 14 */
-    wr16le(&wp, (u16)header16);      /* 20MB, order 12 -> 2c 13 */
+    wr16le(&wp, (u16)header16);      /* memory/order packed header */
     wr8(&wp, flags);
     wr32le(&wp, 1u);                 /* one fragment */
     wr8(&wp, 0x00u);                 /* kind 0, uncompressed fragment flag */
     if (flags & 8u) {
-        wr8(&wp, 0x80u);
-        wr8(&wp, 0x00u);             /* charset range 0x80..0xff */
+        if (range_meta_len) {
+            memcpy(wp, range_meta, (size_t)range_meta_len);
+            wp += range_meta_len;
+        }
+        if (!range_open_end) *wp++ = 0u;
     }
     if ((u32)(wp - payload) + stream_len > cap) {
         free(payload); free(enc.buf); return 0;
@@ -3538,4 +3595,11 @@ fail_state:
     if (enc.buf) free(enc.buf);
     ppmd_free(&st);
     return 0;
+}
+
+unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
+                                  unsigned int *outlen)
+{
+    return ppmd_text_compress_ex(in, inlen, 20u, 12u, 2u,
+                                 0, 0, 0, 0, 1, outlen);
 }
