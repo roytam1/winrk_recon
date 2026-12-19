@@ -590,6 +590,98 @@ def test_legacy_create():
         )
 
 
+def test_legacy_text_wrapper():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        text = t / "mixed.txt"
+        text.write_bytes(
+            bytes(range(0x70, 0x100)) * 3
+            + b"Hello, world! Legacy text wrapper; punctuation.\r\n" * 20
+        )
+        cases = [
+            ("2", "rolz", ["80-ff"], [0x00, 0x80]),
+            ("3", "ppmd", ["70-7f,80-ff"], None),
+            ("4", "ppmz", ["80-ff"], None),
+            ("2", "bitstream-lsb", [], None),
+            ("3", "bitstream-msb", ["80-ff"], None),
+            ("2", "ppmz", ["80-ff"], None),
+            ("4", "rolz", ["70-7f", "80-ff"], [0x80]),
+        ]
+        inner = {"rolz": 0, "ppmd": 1, "ppmz": 1,
+                 "bitstream-lsb": 3, "bitstream-msb": 4}
+        for idx, (outer, method, ranges, descs) in enumerate(cases):
+            arc = t / f"textwrap_{idx}.rk"
+            opts = ["create", "--legacy", "-m", method,
+                    "--legacy-text", outer]
+            for r in ranges:
+                opts += ["--legacy-charset", r]
+            for dsc in (descs if descs is not None else [0x00]):
+                opts += ["--legacy-text-fragment", hex(dsc)]
+            opts.append(arc)
+            opts.append(text)
+            res = run(opts)
+            out = t / f"out_textwrap_{idx}"
+            ext = run(["extract", arc, out])
+            data = arc.read_bytes()
+            ln = int.from_bytes(data[14:18], "little")
+            payload = data[18:18 + ln]
+            m = inner[method]
+            prefix = 7 if m == 0 else (11 if m == 1 else 4)
+            flags = payload[prefix]
+            frag_count = int.from_bytes(payload[prefix + 1:prefix + 5], "little")
+            got_descs = list(payload[prefix + 5:prefix + 5 + frag_count])
+            want_descs = descs if descs is not None else [0x00]
+            meta = b""
+            for r in ranges:
+                for part in r.split(","):
+                    a, b = [int(x, 16) for x in part.split("-")]
+                    meta += bytes([a, 0 if b == 0xFF else b + 1])
+                    if b == 0xFF:
+                        break
+            if ranges and not ranges[-1].endswith("-ff"):
+                meta += b"\x00"
+            want_flags = 0x02 | (0x08 if ranges else 0)
+            meta_at = prefix + 5 + frag_count
+            got_meta = payload[meta_at:meta_at + len(meta)] if meta else b""
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and same_file(find_one(out, "mixed.txt"), text)
+                and payload[0] == int(outer) and payload[1] == 0
+                and payload[2] == m and flags == want_flags
+                and got_descs == want_descs and got_meta == meta,
+                f"legacy text wrapper outer {outer} {method}",
+            )
+
+        # Option validation.
+        bad = run(["create", "--legacy", "-m", "rolz",
+                   "--legacy-text", "5", t / "bad.rk", text])
+        check(bad.returncode != 0, "reject invalid legacy text outer type")
+        bad = run(["create", "--legacy", "-m", "rolz",
+                   "--legacy-charset", "ff-80", t / "bad.rk", text])
+        check(bad.returncode != 0, "reject invalid legacy charset range")
+        bad = run(["create", "--legacy", "-m", "rolz",
+                   "--legacy-charset", "80-ff,70-7f", t / "bad.rk", text])
+        check(bad.returncode != 0, "reject charset range after 0xff end")
+        bad = run(["create", "--legacy", "-m", "store",
+                   "--legacy-text", "2", t / "bad.rk", text])
+        check(bad.returncode != 0, "reject legacy text wrapper on store")
+        bad = run(["create", "-m", "rolz", "--legacy-text", "2",
+                   t / "bad.rk", text])
+        check(bad.returncode != 0, "reject legacy text option without --legacy")
+
+        earc = t / "textwrap_enc.rk"
+        res = run(["create", "--legacy", "-m", "ppmd", "--legacy-text", "3",
+                   "--legacy-charset", "80-ff", "-e", "square",
+                   "-p", "testpass", earc, text])
+        eout = t / "out_textwrap_enc"
+        ext = run(["extract", "-p", "testpass", earc, eout])
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and same_file(find_one(eout, "mixed.txt"), text),
+            "legacy encrypted text wrapper",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -783,6 +875,7 @@ def main():
     test_create_roundtrip()
     test_encrypted_roundtrip()
     test_legacy_create()
+    test_legacy_text_wrapper()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()

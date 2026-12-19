@@ -77,6 +77,23 @@ sections with ROLZ, and supports the legacy unsalted encryption scheme, SFX
 wrappers, and multi-volume splitting.  `--format v2` is an alias for
 `modern`.
 
+With `--legacy` and a compressed method, outer text-wrapper blocks can be
+created with:
+
+- `--legacy-text <2|3|4>` (alias `--text-outer`): wrap each payload in
+  legacy text outer type `2` (English), `3` (German), or `4` (Russian)
+  instead of generic outer type `1`;
+- `--legacy-charset <hex ranges>` (alias `--charset`): add custom charset
+  metadata ranges (comma-separated inclusive hex byte ranges such as
+  `70-7f,80-ff`); this sets wrapper flag bit 3 and uses the matching
+  embedded language dictionary;
+- `--legacy-text-fragment <0x00|0x80>` (alias `--text-fragment`,
+  repeatable): fragment descriptor bytes (default one `0x00`; `0x80` marks
+  the descriptor's compressed bit).
+
+Legacy text-wrapper side-channel formatting streams (`flags` bit 0 complex
+branch) remain read-only.
+
 Examples:
 
 ```
@@ -181,6 +198,9 @@ rkarc extract setup.exe out
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
   Legacy WinRK 1.14 creation supports stored, ROLZ, PPMD/PPMZ and BitStream
-  LSB/MSB payloads.  The legacy ROLZ data encoder emits literal, hash-match,
+  LSB/MSB payloads, including outer types `2`/`3`/`4` raw-text wrappers with
+  fragment descriptor bytes and custom charset metadata.  Side-channel
+  formatting-stream creation (wrapper flags bit 0 complex branch) is not
+  implemented.  The legacy ROLZ data encoder emits literal, hash-match,
   rep-match and short-rep tokens.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

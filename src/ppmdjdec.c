@@ -1865,7 +1865,71 @@ typedef struct {
     u32 counter;
 } Txt;
 
-static void txt_init(Txt *t, u8 flags, const u8 *custom, u32 custom_count,
+static int txt_encoding_type(unsigned int outer)
+{
+    if (outer == 2u) return 0;       /* English */
+    if (outer == 3u) return 6;       /* German */
+    if (outer == 4u) return 11;      /* Russian */
+    if (outer == 5u) return 13;
+    if (outer == 6u) return 5;
+    if (outer == 7u) return 9;
+    return 0;
+}
+
+static void txt_build_tables(int et, u8 *type, u8 *map)
+{
+    int c;
+    for (c = 0; c < 256; ++c) {
+        type[c] = 0u;
+        map[c] = (u8)c;
+    }
+    for (c = 'A'; c <= 'Z'; ++c) {
+        type[c] = 2u;
+        map[c] = (u8)(c + 32);
+    }
+    for (c = 'a'; c <= 'z'; ++c) {
+        type[c] = 1u;
+        map[c] = (u8)(c - 32);
+    }
+    if (et == 6) {
+        for (c = 192; c <= 222; ++c) {
+            if (c != 215) {
+                type[c] = 2u;
+                map[c] = (u8)(c + 32);
+            }
+        }
+        for (c = 224; c <= 254; ++c) {
+            if (c != 247) {
+                type[c] = 1u;
+                map[c] = (u8)(c - 32);
+            }
+        }
+    } else if (et == 11 || et == 13 || et == 5 || et == 9) {
+        for (c = 161; c <= 175; ++c) {
+            if (c != 173) {
+                type[c] = 2u;
+                map[c] = (u8)(c + 80);
+            }
+        }
+        for (c = 176; c <= 207; ++c) {
+            type[c] = 2u;
+            map[c] = (u8)(c + 32);
+        }
+        for (c = 208; c <= 239; ++c) {
+            type[c] = 1u;
+            map[c] = (u8)(c - 32);
+        }
+        for (c = 241; c <= 255; ++c) {
+            if (c != 253) {
+                type[c] = 1u;
+                map[c] = (u8)(c - 80);
+            }
+        }
+    }
+}
+
+static void txt_init(Txt *t, u8 flags, unsigned int outer,
+                     const u8 *custom, u32 custom_count,
                      PpmDict *dict)
 {
     int c;
@@ -1875,16 +1939,9 @@ static void txt_init(Txt *t, u8 flags, const u8 *custom, u32 custom_count,
     t->dict = dict;
     t->custom_count = custom_count;
     if (custom_count) memcpy(t->custom, custom, (size_t)custom_count);
-    for (c = 0; c < 256; ++c) {
-        int ty = 0;
-        if (c >= 'A' && c <= 'Z') ty = 2;
-        else if (c >= 'a' && c <= 'z') ty = 1;
-        t->type[c] = (u8)ty;
-        t->map[c] = (u8)c;
-        t->cls[c] = (u8)((c == 39 || ty > 0) ? 0 : 1);
-    }
-    for (c = 'A'; c <= 'Z'; ++c) t->map[c] = (u8)(c + 32);
-    for (c = 'a'; c <= 'z'; ++c) t->map[c] = (u8)(c - 32);
+    txt_build_tables(txt_encoding_type(outer), t->type, t->map);
+    for (c = 0; c < 256; ++c)
+        t->cls[c] = (u8)((c == 39 || t->type[c] > 0u) ? 0 : 1);
     if (custom_count) {
         u32 k;
         memset(t->dict_map, 0, sizeof(t->dict_map));
@@ -2690,7 +2747,7 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
         goto fail;
     main_ok = 1;
 
-    txt_init(&txt, (u8)flags, custom, custom_count, dict);
+    txt_init(&txt, (u8)flags, outer, custom, custom_count, dict);
 
     if ((flags & 1u) == 0) {
         /* Raw text branch: text transform output maps directly to bytes. */
@@ -2777,7 +2834,7 @@ int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
     memset(&main_dec, 0, sizeof(main_dec));
     main_dec.raw_get = getbyte;
     main_dec.raw_ctx = ctx;
-    txt_init(&txt, (u8)flags, custom, custom_count, dict);
+    txt_init(&txt, (u8)flags, outer, custom, custom_count, dict);
 
     if ((flags & 1u) == 0) {
         for (i = 0; i < outlen; ++i) {
@@ -3159,8 +3216,8 @@ typedef struct {
     u8 flags;
 } EncTxt;
 
-static void enc_txt_init(EncTxt *t, u8 flags, const u8 *custom,
-                         u32 custom_count, PpmDict *dict)
+static void enc_txt_init(EncTxt *t, u8 flags, unsigned int outer,
+                         const u8 *custom, u32 custom_count, PpmDict *dict)
 {
     int c;
     memset(t, 0, sizeof(*t));
@@ -3168,16 +3225,9 @@ static void enc_txt_init(EncTxt *t, u8 flags, const u8 *custom,
     t->custom_count = custom_count;
     t->dict = dict;
     if (custom_count) memcpy(t->custom, custom, (size_t)custom_count);
-    for (c = 0; c < 256; ++c) {
-        int ty = 0;
-        if (c >= 'A' && c <= 'Z') ty = 2;
-        else if (c >= 'a' && c <= 'z') ty = 1;
-        t->type[c] = (u8)ty;
-        t->map[c] = (u8)c;
-        t->cls[c] = (u8)((c == 39 || ty > 0) ? 0 : 1);
-    }
-    for (c = 'A'; c <= 'Z'; ++c) t->map[c] = (u8)(c + 32);
-    for (c = 'a'; c <= 'z'; ++c) t->map[c] = (u8)(c - 32);
+    txt_build_tables(txt_encoding_type(outer), t->type, t->map);
+    for (c = 0; c < 256; ++c)
+        t->cls[c] = (u8)((c == 39 || t->type[c] > 0u) ? 0 : 1);
     if (custom_count) {
         u32 k;
         for (k = 0; k < custom_count; ++k)
@@ -3188,6 +3238,10 @@ static void enc_txt_init(EncTxt *t, u8 flags, const u8 *custom,
 static int enc_txt_emit(EncTxt *t, Ppm *st, PpmEnc *e, u8 sym)
 {
     (void)t;
+    if (!st) {
+        enc_put(e, sym);
+        return !e->fail;
+    }
     if (enc_byte(st, e, sym)) return 1;
     return 0;
 }
@@ -3351,6 +3405,52 @@ static void wr32le(u8 **p, u32 v)
     *(*p)++ = (u8)(v >> 16); *(*p)++ = (u8)(v >> 24);
 }
 
+/* Transform raw bytes into WinRK text-handler token bytes using the same
+ * flags/custom-charset/dictionary setup as ppmd_text_compress, but without
+ * committing to a model codec.  Used by legacy wrapper creation (methods
+ * 0, 1, 3, 4) and other codecs that need the text stream representation. */
+unsigned char *winrk_text_encode_tokens(const unsigned char *in,
+                                        unsigned int inlen,
+                                        unsigned int outer,
+                                        unsigned int flags,
+                                        const unsigned char *custom,
+                                        unsigned int custom_count,
+                                        unsigned int *outlen)
+{
+    EncTxt et;
+    PpmEnc e;
+    PpmDict *dict = 0;
+    u32 i;
+
+    if (outlen) *outlen = 0;
+    if (!in && inlen != 0) return 0;
+    if (flags & 8u) {
+        if (outer < 2u || outer > 4u) return 0;
+        dict = dict_get((int)outer - 2);
+        if (!dict) return 0;
+    }
+    memset(&e, 0, sizeof(e));
+    e.low = 0;
+    e.range = 0xFFFFFFFFu;
+    enc_txt_init(&et, (u8)flags, outer, custom, custom_count, dict);
+    for (i = 0; i < inlen; ++i) {
+        if (!enc_text_put(&et, 0, &e, in[i])) {
+            if (e.buf) free(e.buf);
+            return 0;
+        }
+    }
+    if (!enc_text_put(&et, 0, &e, 10u) || e.fail) {
+        if (e.buf) free(e.buf);
+        return 0;
+    }
+    if (!e.buf) {
+        e.buf = (u8 *)malloc(1);
+        if (!e.buf) return 0;
+    }
+    if (outlen) *outlen = e.len;
+    return e.buf;
+}
+
 unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
                                   unsigned int *outlen)
 {
@@ -3394,7 +3494,7 @@ unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,
     enc.low = 0;
     enc.range = 0xFFFFFFFFu;
 
-    enc_txt_init(&et, flags, custom, custom_count, dict);
+    enc_txt_init(&et, flags, 2u, custom, custom_count, dict);
     for (i = 0; i < inlen; ++i) {
         if (!enc_text_put(&et, &st, &enc, in[i])) goto fail_state;
     }

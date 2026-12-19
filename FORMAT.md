@@ -103,8 +103,11 @@ indicates compressed), followed by counts/stream lengths and optional
 side-channel bytes, then two auxiliary-stream byte counts. The main PPMdJ
 stream follows the optional side streams. `rkarc` reads the full wrapper
 layout (multi-fragment, side-channel streams, custom charsets and embedded
-`.rkdict` dictionaries); wrapper creation emits a single-fragment outer-type-2
-English raw-text stream.
+`.rkdict` dictionaries). Modern method-14 creation emits a single-fragment
+outer-type-2 English raw-text stream; legacy creation supports outer types
+`2`/`3`/`4` raw-text wrappers with descriptor bytes and custom charset
+metadata (`--legacy-text`, `--legacy-text-fragment`, `--legacy-charset`).
+Side-channel stream creation (flags bit 0) is not implemented.
 
 ### Metadata section frames
 
@@ -506,11 +509,10 @@ Legacy creation is enabled with `--legacy` (or `--format legacy`/`winrk114`)
 on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
 
 - File data can be stored in outer type `0` blocks (`00 00` + raw bytes),
-  or compressed with the legacy payload methods now supported by
-  `rkarc`: ROLZ (`-m rolz`, method 0), PPMD/PPMZ (`-m ppmd`/
-  `legacy-ppmd`/`1` or `-m ppmz`/`legacy-ppmz`, method 1), BitStream LSB
-  (`-m bitstream-lsb`/`3`, method 3), and BitStream MSB
-  (`-m bitstream-msb`/`4`, method 4).
+  or compressed with the legacy payload methods `rkarc` supports: ROLZ
+  (`-m rolz`, method 0), PPMD/PPMZ (`-m ppmd`/`legacy-ppmd`/`1` or
+  `-m ppmz`/`legacy-ppmz`, method 1), BitStream LSB (`-m bitstream-lsb`/`3`,
+  method 3), and BitStream MSB (`-m bitstream-msb`/`4`, method 4).
   These use generic outer type `1` blocks with the legacy method headers:
   ROLZ writes `u8 0`, `u32 model_size = 0x200000`, then the stream from
   `src/rolzlegenc.c` (literal, hash-match, rep-match and short-rep tokens);
@@ -523,6 +525,19 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   `u8 order = 20`, then the adaptive bit-context/match-model stream from
   `src/bslegenc.c`.  All methods may be encrypted with the
   legacy unsalted KDF/ECB zero padding.
+- With `--legacy-text <2|3|4>` (aliases `--text-outer`), compressed
+  payloads can instead use a legacy text-wrapper header:
+  `u16 outer = 2/3/4`, the same inner method byte and method header as above,
+  then `u8 flags` (`0x02` text behavior plus `0x08` when custom charset
+  metadata is present), `u32 fragment_count` LE, one descriptor byte per
+  fragment (`--legacy-text-fragment`, `0x00` or `0x80`), optional custom
+  charset range pairs (`--legacy-charset`, inclusive hex ranges encoded as
+  `(start, end+1)`, with `end=0xFF` encoded as `(start, 0)` and terminated by
+  a `0` range byte otherwise), and finally the codec stream over WinRK
+  text-handler token bytes (`src/ppmdjdec.c`'s `winrk_text_encode_tokens`).
+  Outer types select the original English/German/Russian text encoding
+  tables; flag bit 3 enables custom charset/dictionary encoding.  Complex
+  side-channel formatting streams (wrapper flags bit 0) are read-only.
 - Metadata sections use markers `0xA2`/`0xA4`/`0xA6` (encrypted
   `0xB2`/`0xB4`/`0xB6`) carrying the compact big-endian records above,
   compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` implements the
@@ -568,7 +583,9 @@ short-rep tokens.
 - `src/pwcmdec.c`: PWCM decompressor and context-mixing compressor (method 5).
 - `src/ppmdjdec.c`: PPMdJ model + WinRK text-handler decompressor, rkdict
   loading, text transform and adaptive PPM model compressor (method 14), plus
-  the generic text-wrapper stream driver shared by legacy codecs.
+  the generic text-wrapper stream driver shared by legacy codecs and the
+  text-token encoder `winrk_text_encode_tokens` used for legacy outer types
+  2/3/4 wrapper creation.
 - `src/rolzlegdec.c`: legacy WinRK 1.14 ROLZ decoder (method 0 and legacy
   metadata sections).
 - `src/rolzlegenc.c`: legacy ROLZ encoder with rolling hash matches and

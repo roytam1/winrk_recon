@@ -32,6 +32,13 @@ extern unsigned char *fpw_compress(int method, const unsigned char *in,
                                    unsigned int inlen, unsigned int *outlen);
 extern unsigned char *ppmd_text_compress(const unsigned char *in,
                                          unsigned int inlen, unsigned int *outlen);
+extern unsigned char *winrk_text_encode_tokens(const unsigned char *in,
+                                               unsigned int inlen,
+                                               unsigned int outer,
+                                               unsigned int flags,
+                                               const unsigned char *custom,
+                                               unsigned int custom_count,
+                                               unsigned int *outlen);
 extern unsigned char *fast_compress(int method, const unsigned char *in,
                                     unsigned int inlen, unsigned int *outlen);
 extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
@@ -624,13 +631,253 @@ static void mb_put_be(MBuf *b, U64 v, int n)
     }
 }
 
+#define LEGACY_MAX_FRAGS 256
+
+typedef struct {
+    int used;
+    int text_outer;       /* 0 = generic outer type 1; 2/3/4 = text wrapper */
+    u8 custom[256];
+    u32 custom_count;
+    u8 range_meta[512];   /* encoded custom charset range pairs */
+    u32 range_meta_len;
+    int range_open_end;   /* last range encoded as end=0 (through 0xFF) */
+    u8 frags[LEGACY_MAX_FRAGS];
+    u32 frag_count;
+} LegacyCreateOpts;
+
+static void legacy_opts_init(LegacyCreateOpts *o)
+{
+    memset(o, 0, sizeof(*o));
+}
+
+static int parse_dec_or_hex_byte(const char *s, u32 *out)
+{
+    u32 v = 0;
+    int any = 0;
+    if (!s || !*s) return 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        if (!*s) return 0;
+        while (*s) {
+            int d;
+            if (*s >= '0' && *s <= '9') d = *s - '0';
+            else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+            else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+            else return 0;
+            v = (v << 4) + (u32)d;
+            if (v > 255u) return 0;
+            any = 1;
+            s++;
+        }
+    } else {
+        while (*s) {
+            if (*s < '0' || *s > '9') return 0;
+            v = v * 10u + (u32)(*s - '0');
+            if (v > 255u) return 0;
+            any = 1;
+            s++;
+        }
+    }
+    if (!any) return 0;
+    *out = v;
+    return 1;
+}
+
+static int parse_hex_byte_prefix(const char **ps, u32 *out)
+{
+    const char *s = *ps;
+    u32 v = 0;
+    int any = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    while (*s) {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        else break;
+        v = (v << 4) + (u32)d;
+        if (v > 255u) return 0;
+        any = 1;
+        s++;
+    }
+    if (!any) return 0;
+    *out = v;
+    *ps = s;
+    return 1;
+}
+
+static int legacy_add_charset(LegacyCreateOpts *o, const char *s)
+{
+    const char *p = s;
+    if (!o || !s || o->range_open_end) return 0;
+    while (*p) {
+        u32 a, b, c;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!parse_hex_byte_prefix(&p, &a)) return 0;
+        if (*p != '-') return 0;
+        ++p;
+        if (!parse_hex_byte_prefix(&p, &b)) return 0;
+        if (a == 0u || a > b) return 0;
+        if (o->range_meta_len + 2u > (u32)sizeof(o->range_meta)) return 0;
+        o->range_meta[o->range_meta_len++] = (u8)a;
+        if (b == 255u) {
+            o->range_meta[o->range_meta_len++] = 0u;
+            o->range_open_end = 1;
+        } else {
+            o->range_meta[o->range_meta_len++] = (u8)(b + 1u);
+        }
+        for (c = a; c <= b && c < 256u; ++c) {
+            if (o->custom_count < 256u)
+                o->custom[o->custom_count++] = (u8)c;
+        }
+        while (*p == ' ' || *p == '\t') ++p;
+        if (o->range_open_end) {
+            if (*p) return 0;
+            break;
+        }
+        if (*p == ',' || *p == ';') {
+            ++p;
+            continue;
+        }
+        if (*p) return 0;
+        break;
+    }
+    o->used = 1;
+    return 1;
+}
+
+static u8 *legacy_encode_stream(int method, const u8 *raw, u32 fsz,
+                                int text_wrapper, u32 *outlen)
+{
+    *outlen = 0;
+    if (method == RK_METHOD_LEGACY_ROLZ) {
+        unsigned int sl = 0;
+        u8 *stream = rolzleg_compress(raw, fsz, 0x200000u, &sl);
+        *outlen = (u32)sl;
+        return stream;
+    }
+    if (method == RK_METHOD_LEGACY_PPMD || method == RK_METHOD_LEGACY_PPMZ) {
+        unsigned int sl = 0;
+        unsigned int variant = (method == RK_METHOD_LEGACY_PPMD) ? 6u : 7u;
+        PpmdLegDec *enc = ppmdleg_enc_open(0x02000000u, 16,
+                                           (int)(variant | (text_wrapper ? 0x10u : 0u)));
+        u32 clen;
+        u8 *stream;
+        if (!enc) return 0;
+        for (clen = 0; clen < fsz; ++clen) {
+            if (!ppmdleg_enc_put(enc, raw[clen])) {
+                ppmdleg_close(enc);
+                return 0;
+            }
+        }
+        stream = ppmdleg_enc_finish(enc, &sl);
+        ppmdleg_close(enc);
+        *outlen = (u32)sl;
+        return stream;
+    }
+    if (method == RK_METHOD_LEGACY_BSLSB ||
+        method == RK_METHOD_LEGACY_BSMSB) {
+        unsigned int sl = 0;
+        u8 *stream = bsleg_compress(raw, fsz, 20,
+                                    method == RK_METHOD_LEGACY_BSLSB, &sl);
+        *outlen = (u32)sl;
+        return stream;
+    }
+    return 0;
+}
+
+static u8 *make_legacy_text_payload(int method, const u8 *raw, u32 fsz,
+                                    const LegacyCreateOpts *opts, u32 *outlen)
+{
+    u8 *tokens = 0;
+    u8 *stream = 0;
+    u8 *p = 0;
+    u32 toklen = 0, clen = 0, total, pos, flags, frag_count, i;
+    u32 range_len = 0;
+    u32 outer = (u32)opts->text_outer;
+    u32 prefix;
+    u8 inner;
+    unsigned int variant = 0;
+
+    *outlen = 0;
+    if (outer < 2u || outer > 4u) return 0;
+    if (method == RK_METHOD_LEGACY_ROLZ) inner = 0u;
+    else if (method == RK_METHOD_LEGACY_PPMD ||
+             method == RK_METHOD_LEGACY_PPMZ) inner = 1u;
+    else if (method == RK_METHOD_LEGACY_BSLSB) inner = 3u;
+    else if (method == RK_METHOD_LEGACY_BSMSB) inner = 4u;
+    else return 0;
+    if (inner == 1u)
+        variant = (method == RK_METHOD_LEGACY_PPMD) ? 6u : 7u;
+
+    flags = 0x02u; /* text behavior */
+    if (opts->custom_count) flags |= 0x08u;
+    if (flags & 8u) {
+        range_len = opts->range_meta_len;
+        if (!opts->range_open_end) ++range_len;
+    }
+
+    tokens = winrk_text_encode_tokens(raw, fsz, outer, flags,
+                                      opts->custom, opts->custom_count,
+                                      &toklen);
+    if (!tokens) return 0;
+    stream = legacy_encode_stream(method, tokens, toklen, 1, &clen);
+    free(tokens);
+    if (!stream) return 0;
+
+    frag_count = opts->frag_count ? opts->frag_count : 1u;
+    if (inner == 0u) prefix = 7u;
+    else if (inner == 1u) prefix = 11u;
+    else prefix = 4u;
+    total = prefix + 1u + 4u + frag_count + range_len + clen;
+    p = (u8*)xmalloc((size_t)total);
+    if (!p) { free(stream); return 0; }
+
+    p[0] = (u8)outer;
+    p[1] = 0;
+    p[2] = inner;
+    if (inner == 0u) {
+        p[3] = 0; p[4] = 0; p[5] = 0x20; p[6] = 0;
+    } else if (inner == 1u) {
+        p[3] = 0; p[4] = 0; p[5] = 0; p[6] = 2;
+        p[7] = (u8)variant; p[8] = 0; p[9] = 16; p[10] = 0;
+    } else {
+        p[3] = 20;
+    }
+    pos = prefix;
+    p[pos++] = (u8)flags;
+    p[pos++] = (u8)(frag_count & 0xFFu);
+    p[pos++] = (u8)((frag_count >> 8) & 0xFFu);
+    p[pos++] = (u8)((frag_count >> 16) & 0xFFu);
+    p[pos++] = (u8)((frag_count >> 24) & 0xFFu);
+    if (opts->frag_count) {
+        for (i = 0; i < frag_count; ++i) p[pos++] = opts->frags[i];
+    } else {
+        p[pos++] = 0x00u;
+    }
+    if (flags & 8u) {
+        if (opts->range_meta_len) {
+            memcpy(p + pos, opts->range_meta, (size_t)opts->range_meta_len);
+            pos += opts->range_meta_len;
+        }
+        if (!opts->range_open_end) p[pos++] = 0;
+    }
+    memcpy(p + pos, stream, (size_t)clen);
+    pos += clen;
+    free(stream);
+    *outlen = pos;
+    return p;
+}
+
 static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
-                                     u32 *outlen)
+                                     const LegacyCreateOpts *opts, u32 *outlen)
 {
     u8 *p;
     u8 *stream;
     u32 clen = 0;
     *outlen = 0;
+    if (opts && opts->text_outer)
+        return make_legacy_text_payload(method, raw, fsz, opts, outlen);
     if (method == 0 || fsz == 0u) {
         p = (u8*)xmalloc((size_t)fsz + 2u);
         p[0] = 0;
@@ -639,11 +886,9 @@ static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
         *outlen = fsz + 2u;
         return p;
     }
+    stream = legacy_encode_stream(method, raw, fsz, 0, &clen);
+    if (!stream) return 0;
     if (method == RK_METHOD_LEGACY_ROLZ) {
-        unsigned int sl = 0;
-        stream = rolzleg_compress(raw, fsz, 0x200000u, &sl);
-        if (!stream) return 0;
-        clen = (u32)sl;
         p = (u8*)xmalloc((size_t)clen + 7u);
         p[0] = 1;
         p[1] = 0;
@@ -659,20 +904,7 @@ static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
     }
     if (method == RK_METHOD_LEGACY_PPMD ||
         method == RK_METHOD_LEGACY_PPMZ) {
-        unsigned int sl = 0;
         unsigned int variant = (method == RK_METHOD_LEGACY_PPMD) ? 6u : 7u;
-        PpmdLegDec *enc = ppmdleg_enc_open(0x02000000u, 16, (int)variant);
-        if (!enc) return 0;
-        for (clen = 0; clen < fsz; ++clen) {
-            if (!ppmdleg_enc_put(enc, raw[clen])) {
-                ppmdleg_close(enc);
-                return 0;
-            }
-        }
-        stream = ppmdleg_enc_finish(enc, &sl);
-        ppmdleg_close(enc);
-        if (!stream) return 0;
-        clen = (u32)sl;
         p = (u8*)xmalloc((size_t)clen + 11u);
         p[0] = 1;
         p[1] = 0;
@@ -692,11 +924,6 @@ static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
     }
     if (method == RK_METHOD_LEGACY_BSLSB ||
         method == RK_METHOD_LEGACY_BSMSB) {
-        unsigned int sl = 0;
-        stream = bsleg_compress(raw, fsz, 20,
-                                method == RK_METHOD_LEGACY_BSLSB, &sl);
-        if (!stream) return 0;
-        clen = (u32)sl;
         p = (u8*)xmalloc((size_t)clen + 4u);
         p[0] = 1;
         p[1] = 0;
@@ -707,6 +934,7 @@ static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
         free(stream);
         return p;
     }
+    free(stream);
     return 0;
 }
 
@@ -741,7 +969,8 @@ static int write_section_legacy(FILE *out, u8 plain_marker, const MBuf *raw,
 static int cmd_create_legacy(const char *arcname, const char *sfx_template,
                              int method, int enc_method,
                              const char *password, int password_utf8,
-                             int nfiles, char **names)
+                             int nfiles, char **names,
+                             const LegacyCreateOpts *opts)
 {
     FILE *out;
     RkFile *files;
@@ -934,7 +1163,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
 
-        payload = make_legacy_block_payload(method, raw, fsz, &plen);
+        payload = make_legacy_block_payload(method, raw, fsz, opts, &plen);
         free(raw);
         if (!payload) {
             fclose(out);
@@ -1584,7 +1813,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
                             int method, int enc_method,
                             const char *password, int password_utf8,
                             int nfiles, char **names, u32 volume_size,
-                            int legacy)
+                            int legacy, const LegacyCreateOpts *opts)
 {
     RkVolWriter vw;
     RkFile *files = 0;
@@ -1759,7 +1988,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
         if (legacy)
-            payload = make_legacy_block_payload(method, raw, fsz, &plen);
+            payload = make_legacy_block_payload(method, raw, fsz, opts, &plen);
         else
             payload = make_block_payload(method, raw, fsz, &plen);
         free(raw);
@@ -1953,7 +2182,8 @@ done:
 
 static int cmd_create(const char *arcname, const char *sfx_template, int method,
                       int enc_method, const char *password, int password_utf8,
-                      int nfiles, char **names, u32 volume_size, int legacy)
+                      int nfiles, char **names, u32 volume_size, int legacy,
+                      const LegacyCreateOpts *opts)
 {
     FILE *out;
     RkFile *files;
@@ -1990,6 +2220,24 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
         fprintf(stderr, "rkarc: legacy compression methods require --legacy\n");
         return 1;
     }
+    if (opts && opts->used) {
+        if (!legacy) {
+            fprintf(stderr, "rkarc: legacy text options require --legacy\n");
+            return 1;
+        }
+        if (!opts->text_outer) {
+            fprintf(stderr, "rkarc: charset/fragment/punctuation options require --legacy-text\n");
+            return 1;
+        }
+        if (method == 0 || (method != RK_METHOD_LEGACY_ROLZ &&
+                            method != RK_METHOD_LEGACY_BSLSB &&
+                            method != RK_METHOD_LEGACY_BSMSB &&
+                            method != RK_METHOD_LEGACY_PPMD &&
+                            method != RK_METHOD_LEGACY_PPMZ)) {
+            fprintf(stderr, "rkarc: --legacy-text requires a compressed legacy method\n");
+            return 1;
+        }
+    }
     if (volume_size > 0 && nfiles > 0) {
         if (volume_size < 256u) {
             fprintf(stderr, "rkarc: volume size must be at least 256 bytes\n");
@@ -1997,11 +2245,11 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
         }
         return cmd_create_multi(arcname, sfx_template, method, enc_method,
                                 password, password_utf8, nfiles, names,
-                                volume_size, legacy);
+                                volume_size, legacy, opts);
     }
     if (legacy) {
         return cmd_create_legacy(arcname, sfx_template, method, enc_method,
-                                 password, password_utf8, nfiles, names);
+                                 password, password_utf8, nfiles, names, opts);
     }
     if (enc_method) {
         if (!password) {
@@ -2937,19 +3185,8 @@ static int decompress_legacy_text(const u8 *p, u32 len, u8 *out, u32 outlen)
             else { side_b = tmp; side_b_len = cnt; }
         }
     } else {
-        for (i = 0; i < frag_count; i++) {
-            if (comp[i]) {
-                if (pos + 16u > len) goto done;
-                f4[i] = get32le(p + pos);
-                f8[i] = get32le(p + pos + 4);
-                fc[i] = get32le(p + pos + 8);
-                f10[i] = get32le(p + pos + 12);
-                pos += 16u;
-                if (f4[i] > len - pos) goto done;
-                sides[i] = p + pos;
-                pos += f4[i];
-            }
-        }
+        /* Flags bit 0 clear: the main codec stream follows directly.
+           Descriptor bytes are metadata only and have no field payload. */
     }
 
     memset(&ctx, 0, sizeof(ctx));
@@ -3838,6 +4075,66 @@ static int password_option(int argc, char **argv, int *argi,
     return 1;
 }
 
+/* Parse legacy text-wrapper creation options.  Returns 1 if consumed,
+ * 0 if not a legacy text option, or -1 on error. */
+static int legacy_parse_option(int argc, char **argv, int *argi,
+                               LegacyCreateOpts *o)
+{
+    const char *a = argv[*argi];
+    const char *val = 0;
+    int r;
+    r = opt_take_long(argc, argv, argi, "--legacy-text", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--text-outer", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        u32 v = 0;
+        if (!parse_dec_or_hex_byte(val, &v) || v < 2u || v > 4u) {
+            fprintf(stderr, "rkarc: legacy text outer type must be 2, 3 or 4\n");
+            return -1;
+        }
+        o->text_outer = (int)v;
+        o->used = 1;
+        return 1;
+    }
+    r = opt_take_long(argc, argv, argi, "--legacy-charset", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--charset", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        if (!legacy_add_charset(o, val)) {
+            fprintf(stderr, "rkarc: invalid legacy charset range '%s'\n", val);
+            return -1;
+        }
+        return 1;
+    }
+    r = opt_take_long(argc, argv, argi, "--legacy-text-fragment", &val);
+    if (r == 0)
+        r = opt_take_long(argc, argv, argi, "--text-fragment", &val);
+    if (r < 0) {
+        fprintf(stderr, "rkarc: option '%s' requires an argument\n", a);
+        return -1;
+    }
+    if (r > 0) {
+        u32 v = 0;
+        if (!parse_dec_or_hex_byte(val, &v) || (v & 0x7Fu) != 0u ||
+            o->frag_count >= LEGACY_MAX_FRAGS) {
+            fprintf(stderr, "rkarc: legacy text fragment must be 0x00 or 0x80\n");
+            return -1;
+        }
+        o->frags[o->frag_count++] = (u8)v;
+        o->used = 1;
+        return 1;
+    }
+    return 0;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -3864,6 +4161,11 @@ static void usage(void)
         "         ppmz/legacy-ppmz, bitstream-lsb/3, bitstream-msb/4\n"
         "Ciphers: square (1), rijndael-128/aes (2), rijndael-192 (3),\n"
         "         rijndael-256 (4), twofish-128 (5), twofish-192 (6), twofish-256 (7)\n");
+    fprintf(stderr,
+        "Legacy text wrapper creation (with --legacy and compressed -m):\n"
+        "         --legacy-text <2|3|4>   outer wrapper type (English/German/Russian)\n"
+        "         --legacy-charset <ranges>  hex byte ranges, e.g. 80-ff,c0-d6\n"
+        "         --legacy-text-fragment <byte>  descriptor (0x00 or 0x80, repeatable)\n");
     fprintf(stderr,
         "Options: -p/--password <pw>, -e/--encrypt/--cipher <cipher>,\n"
         "         -m/--method <method>, -v/--volume-size <bytes>[k|m],\n"
@@ -3892,6 +4194,8 @@ int main(int argc, char **argv)
         const char *password = 0;
         char *password_owned = 0;
         int password_utf8 = 0;
+        LegacyCreateOpts legacy_opts;
+        legacy_opts_init(&legacy_opts);
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
@@ -3900,6 +4204,9 @@ int main(int argc, char **argv)
             r = password_option(argc, argv, &argi, &password, &password_owned,
                                 &password_utf8);
             if (r < 0) return 1;
+            if (r > 0) continue;
+            r = legacy_parse_option(argc, argv, &argi, &legacy_opts);
+            if (r < 0) { free(password_owned); return 1; }
             if (r > 0) continue;
             if (!strcmp(a, "--legacy")) { legacy = 1; argi++; continue; }
             r = opt_take_long(argc, argv, &argi, "--format", &val);
@@ -3952,7 +4259,8 @@ int main(int argc, char **argv)
         {
             int rc = cmd_create(argv[argi], 0, method, enc_method, password,
                                 password_utf8, argc - argi - 1,
-                                argv + argi + 1, volume_size, legacy);
+                                argv + argi + 1, volume_size, legacy,
+                                &legacy_opts);
             free(password_owned);
             return rc;
         }
@@ -3966,6 +4274,8 @@ int main(int argc, char **argv)
         const char *password = 0;
         char *password_owned = 0;
         int password_utf8 = 0;
+        LegacyCreateOpts legacy_opts;
+        legacy_opts_init(&legacy_opts);
         while (argi < argc) {
             const char *a = argv[argi];
             int r;
@@ -3974,6 +4284,9 @@ int main(int argc, char **argv)
             r = password_option(argc, argv, &argi, &password, &password_owned,
                                 &password_utf8);
             if (r < 0) return 1;
+            if (r > 0) continue;
+            r = legacy_parse_option(argc, argv, &argi, &legacy_opts);
+            if (r < 0) { free(password_owned); return 1; }
             if (r > 0) continue;
             if (!strcmp(a, "--legacy")) { legacy = 1; argi++; continue; }
             r = opt_take_long(argc, argv, &argi, "--format", &val);
@@ -4026,7 +4339,8 @@ int main(int argc, char **argv)
         {
             int rc = cmd_create(argv[argi], argv[argi + 1], method, enc_method,
                                 password, password_utf8, argc - argi - 2,
-                                argv + argi + 2, volume_size, legacy);
+                                argv + argi + 2, volume_size, legacy,
+                                &legacy_opts);
             free(password_owned);
             return rc;
         }
