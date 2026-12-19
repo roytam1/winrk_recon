@@ -513,7 +513,8 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   (`-m bitstream-msb`/`4`, method 4).
   These use generic outer type `1` blocks with the legacy method headers:
   ROLZ writes `u8 0`, `u32 model_size = 0x200000`, then the stream from
-  `src/rolzlegenc.c` (literal and hash-match tokens); PPMD/PPMZ writes `u8 1`,
+  `src/rolzlegenc.c` (literal, hash-match, rep-match and short-rep tokens);
+  PPMD/PPMZ writes `u8 1`,
   `u32 model_size = 0x02000000`, `u32 hf = (16 << 16) | variant`
   (`variant = 6` PPMD or `7` PPMZ), then the adaptive PPMD/PPMZ stream
   from `src/ppmdlegdec.c` (`src/ppmdlegenc.h`); generic streams use
@@ -526,7 +527,7 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   `0xB2`/`0xB4`/`0xB6`) carrying the compact big-endian records above,
   compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` implements the
   original ROLZ token codec (same arithmetic coder, adaptive models, literal
-  tree, rolling hash table, and hash-match tokens) at
+  tree, rolling hash table, and match/rep/short-rep tokens) at
   `model_size = 0x200000`; it decodes in both `rkarc` and WinRK 1.14.
 - The CD header uses revision bytes `0x0101`/`0x0100`; codec flags are
   `0x4` for ROLZ data, `0x8` for PPMD/PPMZ data, `0x40` for BitStream data,
@@ -547,8 +548,8 @@ Legacy payload compression methods `0` (ROLZ), `1` (PPMD/PPMZ), `3`/`4`
 (BitStream) can all be read and written.  The legacy PPMD/PPMZ encoder
 shares the original model implementation and arithmetic coder in
 `src/ppmdlegdec.c`; its streams and flags match original WinRK 1.14 output.
-The legacy ROLZ data encoder emits literal and hash-match tokens (rep and
-short-match shortcut tokens are not yet generated).
+The legacy ROLZ data encoder emits literal, hash-match, rep-match and
+short-rep tokens.
 
 ## 6. `rkarc` implementation notes
 

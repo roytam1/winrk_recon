@@ -42,6 +42,8 @@ rkarc test [-p <password>] <archive.rk|archive.exe>
 Aliases: `c`, `a`, `add` for create; `sfx` for create-sfx; `x`, `unpack`
 for extract; `l`/`list` for list; `t`/`test` for integrity verification
 (decompresses all fragments and checks CRCs without writing files).
+Extraction rejects unsafe archive member paths (absolute/drive paths and
+`..` components).
 
 Options may use `--method`, `--encrypt`/`--cipher`, and `--password`; attached
 forms such as `-ppassword`, `--password=password` and `-eaes256` also work.
@@ -160,7 +162,7 @@ rkarc extract setup.exe out
   - legacy WinRK 1.14 ROLZ (`src/rolzlegdec.c`), BitStream LSB/MSB
     (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) codecs for
     reading old archives, plus `src/rolzlegenc.c` for legacy metadata/data
-    hash-match ROLZ streams, `src/bslegenc.c` for legacy BitStream LSB/MSB,
+    hash-match ROLZ streams with rep/short-match tokens, `src/bslegenc.c` for legacy BitStream LSB/MSB,
     and the PPMD/PPMZ encoder in `src/ppmdlegdec.c` (`src/ppmdlegenc.h`) for
     legacy creation.
 * Creation method selector:
@@ -179,6 +181,6 @@ rkarc extract setup.exe out
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
   Legacy WinRK 1.14 creation supports stored, ROLZ, PPMD/PPMZ and BitStream
-  LSB/MSB payloads.  The legacy ROLZ data encoder emits literal and
-  hash-match tokens; rep/short-match shortcut tokens are not yet generated.
+  LSB/MSB payloads.  The legacy ROLZ data encoder emits literal, hash-match,
+  rep-match and short-rep tokens.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

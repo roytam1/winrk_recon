@@ -5,7 +5,7 @@
  * uses the same arithmetic coder, adaptive binary models, literal tree,
  * match/rep models and rolling hash table so its stream can be decoded by
  * original WinRK 1.14.  Matches are found with the same rolling hash table
- * layout and emitted as normal hash-match tokens.
+ * layout and emitted as hash-match, rep-match and short-rep tokens.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -340,6 +340,8 @@ static void tree_encode(TreeModel *t, RangeEnc *e, u32 ctx, u32 sym)
 
 static const u8 STATE_LITERAL[9] = { 0, 3, 6, 0, 3, 6, 0, 3, 6 };
 static const u8 STATE_MATCH[9]   = { 1, 4, 7, 1, 4, 7, 1, 4, 7 };
+static const u8 STATE_REP[9]     = { 1, 4, 7, 1, 4, 7, 1, 4, 7 };
+static const u8 STATE_SHORT[9]   = { 2, 5, 8, 2, 5, 8, 2, 5, 8 };
 
 /* Build the slot -> extra bits/base tables exactly as the decoder. */
 static void build_len_tables(u32 table_size, u32 *bits, u32 *base, u32 *n292)
@@ -516,6 +518,21 @@ static int find_match(RolzLegEnc *z, const u8 *in, u32 inlen, u32 in_idx,
     return 1;
 }
 
+static void write_token_bytes(RolzLegEnc *z, const u8 *in, u32 in_idx,
+                              u32 pos, u32 length)
+{
+    u32 i;
+    for (i = 0u; i < length; ++i) {
+        u32 dest = pos + i;
+        u32 p1, p2, c;
+        z->buf[dest] = in[in_idx + i];
+        p1 = (dest >= 1u) ? (u32)z->buf[dest - 1u] : 0u;
+        p2 = (dest >= 2u) ? (u32)z->buf[dest - 2u] : 0u;
+        c = p1 | (2u * (p2 & 0x40u));
+        insert_hash_enc(z, c, dest);
+    }
+}
+
 unsigned char *rolzleg_compress(const unsigned char *in, unsigned int inlen,
                                 unsigned int model_size,
                                 unsigned int *outlen)
@@ -569,7 +586,9 @@ unsigned char *rolzleg_compress(const unsigned char *in, unsigned int inlen,
     while (in_idx < inlen) {
         u32 pos, prev2, prev1, ctx_hash, ctx_index, lit_ctx;
         u32 match_len = 0u, match_extra = 0u;
-        int have_match;
+        u32 rep_len = 0u, rep_idx = 0u, rep_dist = 0u;
+        u32 ridx, max_len;
+        int have_match, have_rep, short_rep;
 
         if (z.write_pos >= z.buf_size - 1024u) {
             u32 sh = z.shift_amount;
@@ -588,14 +607,56 @@ unsigned char *rolzleg_compress(const unsigned char *in, unsigned int inlen,
         match_extra = 0u;
         have_match = find_match(&z, in, inlen, in_idx, ctx_hash,
                                 &match_len, &match_extra);
-
         if (have_match) {
             u32 slot = match_len - 2u;
             if (slot >= 1023u || (slot == 0u && match_extra > 2u))
                 have_match = 0;
         }
 
-        if (have_match) {
+        max_len = inlen - in_idx;
+        if (max_len > 1024u) max_len = 1024u;
+        for (ridx = 0u; ridx < 3u; ++ridx) {
+            u32 d = z.repdist[ridx];
+            u32 l;
+            if (d == 0u || d > pos || d > in_idx) continue;
+            l = 0u;
+            while (l < max_len && in[in_idx - d + l] == in[in_idx + l]) ++l;
+            if (l >= 2u && l > rep_len) {
+                rep_len = l;
+                rep_idx = ridx;
+                rep_dist = d;
+            }
+        }
+        have_rep = (rep_len >= 2u);
+        short_rep = 0;
+        if (!have_rep && !have_match) {
+            u32 d = z.repdist[0];
+            if (d != 0u && d <= pos && d <= in_idx &&
+                in[in_idx] == in[in_idx - d]) short_rep = 1;
+        }
+
+        if (have_rep && (!have_match || rep_len >= match_len)) {
+            u32 length = rep_len;
+            u32 reuse = (length == z.replen[rep_idx]) ? 1u : 0u;
+
+            bit_encode(&z.is_match[ctx_index], &z.e, 1);
+            bit_encode(&z.match_flag[z.state], &z.e, 1);
+            bit_encode(&z.rep_flag[z.state], &z.e, 0);
+            sym_encode(&z.m284, &z.e, rep_idx);
+            bit_encode(&z.single[0], &z.e, (int)reuse);
+            if (!reuse)
+                sym_encode(&z.m288, &z.e, length - 2u);
+            if (rep_idx != 0u) {
+                z.repdist[rep_idx] = z.repdist[0];
+                z.repdist[0] = rep_dist;
+                z.replen[rep_idx] = z.replen[0];
+            }
+            z.replen[0] = length;
+            z.state = STATE_REP[z.state];
+            write_token_bytes(&z, in, in_idx, pos, length);
+            z.write_pos += length;
+            in_idx += length;
+        } else if (have_match) {
             u32 length = match_len;
             u32 extra = match_extra;
             u32 slot = length - 2u;
@@ -621,24 +682,23 @@ unsigned char *rolzleg_compress(const unsigned char *in, unsigned int inlen,
             z.replen[1] = z.replen[0];
             z.replen[0] = length;
             z.state = STATE_MATCH[z.state];
-            for (i = 0u; i < length; ++i) {
-                u32 dest = pos + i;
-                u32 p1, p2, c;
-                z.buf[dest] = in[in_idx + i];
-                p1 = (dest >= 1u) ? (u32)z.buf[dest - 1u] : 0u;
-                p2 = (dest >= 2u) ? (u32)z.buf[dest - 2u] : 0u;
-                c = p1 | (2u * (p2 & 0x40u));
-                insert_hash_enc(&z, c, dest);
-            }
+            write_token_bytes(&z, in, in_idx, pos, length);
             z.write_pos += length;
             in_idx += length;
+        } else if (short_rep) {
+            bit_encode(&z.is_match[ctx_index], &z.e, 1);
+            bit_encode(&z.match_flag[z.state], &z.e, 1);
+            bit_encode(&z.rep_flag[z.state], &z.e, 1);
+            z.state = STATE_SHORT[z.state];
+            write_token_bytes(&z, in, in_idx, pos, 1u);
+            z.write_pos++;
+            in_idx++;
         } else {
             u32 lit = (u32)in[in_idx];
             bit_encode(&z.is_match[ctx_index], &z.e, 0);
             lit_ctx = ((8u * (prev2 & 0xE0u)) ^ prev1) & 0x7FFu;
             tree_encode(&z.lit_tree, &z.e, lit_ctx, lit);
-            z.buf[pos] = (u8)lit;
-            insert_hash_enc(&z, ctx_hash, pos);
+            write_token_bytes(&z, in, in_idx, pos, 1u);
             z.state = STATE_LITERAL[z.state];
             z.write_pos++;
             in_idx++;

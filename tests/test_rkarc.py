@@ -649,6 +649,29 @@ def test_integrity_command():
         check(pos >= 0 and badt.returncode != 0, "test command detects corruption")
 
 
+def test_unsafe_member_paths():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        sub = t / "sub"
+        sub.mkdir()
+        victim = t / "victim.txt"
+        victim.write_bytes(b"do not overwrite" * 8)
+        arc = t / "evil.rk"
+        proc = subprocess.run(
+            [str(EXE), "create", str(arc), "..\\victim.txt"],
+            cwd=str(sub), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        victim.unlink()
+        out = t / "out"
+        ext = run(["extract", arc, out])
+        check(
+            proc.returncode == 0 and ext.returncode != 0
+            and not victim.exists(),
+            "reject unsafe archive member path",
+        )
+
+
 def test_password_sources():
     with tempfile.TemporaryDirectory() as td:
         env_arc = Path(td) / "env.rk"
@@ -764,6 +787,7 @@ def main():
     test_multivolume_sfx()
     test_empty_archives()
     test_integrity_command()
+    test_unsafe_member_paths()
     test_password_sources()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0

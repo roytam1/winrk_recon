@@ -2685,6 +2685,22 @@ static int mkdirs_for(char *fullpath)
     return 1;
 }
 
+static int member_path_safe(const char *name)
+{
+    const char *p = name;
+    if (!p || !*p) return 0;
+    if (p[0] == '\\' || p[0] == '/') return 0;
+    if (p[0] && p[1] == ':') return 0;
+    while (*p) {
+        const char *q = p;
+        while (*q && *q != '\\' && *q != '/') ++q;
+        if ((q - p) == 2 && p[0] == '.' && p[1] == '.') return 0;
+        p = q;
+        while (*p == '\\' || *p == '/') ++p;
+    }
+    return 1;
+}
+
 /* ---------------- legacy WinRK 1.14 compression methods ---------------- */
 typedef struct {
     int kind; /* 0 = ROLZ, 1 = PPMD/PPMZ, 3/4 = bitstream */
@@ -3447,6 +3463,10 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
         char *nm = files[i].name ? files[i].name : (char*)"file";
         FILE *of;
         u32 j;
+        if (!member_path_safe(nm)) {
+            fprintf(stderr, "rkarc: unsafe archive member path '%s'\n", nm);
+            goto bad;
+        }
         if (dest && *dest) {
             if (strlen(dest) + strlen(nm) + 2 >= sizeof(full)) { fprintf(stderr,"path too long\n"); goto bad; }
             strcpy(full, dest);
