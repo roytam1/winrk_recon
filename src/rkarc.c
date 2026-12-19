@@ -3530,7 +3530,7 @@ static int decompress_legacy_text(const u8 *p, u32 len, u8 *out, u32 outlen)
     flags = p[pos++];
     frag_count = get32le(p + pos);
     pos += 4u;
-    if (frag_count > 4096u) return 0;
+    if (frag_count > 1000000u) return 0;
 
     kinds = (u8*)xmalloc(frag_count ? frag_count : 1);
     comp = (u8*)xmalloc(frag_count ? frag_count : 1);

@@ -817,6 +817,22 @@ def test_text_side_channel():
             "modern method14 side-channel roundtrip",
         )
 
+        # More than 4096 generated side-channel fragments.
+        many = t / "many.txt"
+        many.write_bytes(
+            b"0123456789abcdefghijklmnopqrstuvwxyz"
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 4000
+        )
+        many_arc = t / "m_many.rk"
+        res = run(["create", "-m", "14", "--side-channel", many_arc, many])
+        many_out = t / "m_many_out"
+        ext = run(["extract", many_arc, many_out])
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and same_file(find_one(many_out, "many.txt"), many),
+            "modern side-channel over 4096 fragments",
+        )
+
         # Modern side-channel with outer type, custom charset, model profile
         # and multi-volume splitting.
         mar2 = t / "m_side_opts.rk"

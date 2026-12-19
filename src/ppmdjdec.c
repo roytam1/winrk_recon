@@ -2647,7 +2647,7 @@ int ppmd_text_decompress(const unsigned char *payload, unsigned int len,
 
     if (!rd_u8(payload, len, &pos, &flags)) return 0;
     if (!rd_u32(payload, len, &pos, &frag_count)) return 0;
-    if (frag_count > 4096u) return 0;
+    if (frag_count > 1000000u) return 0;
     if (frag_count) {
         frags = (TextFrag *)calloc((size_t)frag_count, sizeof(TextFrag));
         if (!frags) return 0;
@@ -2814,7 +2814,7 @@ int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
     int ok = 0;
 
     if ((!out && outlen != 0u) || !getbyte) return 0;
-    if (frag_count > 4096u) return 0;
+    if (frag_count > 1000000u) return 0;
     if (frag_count) {
         frags = (TextFrag *)calloc((size_t)frag_count, sizeof(TextFrag));
         if (!frags) return 0;
