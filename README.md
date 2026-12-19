@@ -32,7 +32,7 @@ mingw32-make test
 ## Usage
 
 ```
-rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]
+rkarc create [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] <archive.rk> [<file>...]
 rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] <out.exe> <stub.exe> [<file>...]
 rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
 rkarc list [-p <password>] <archive.rk|archive.exe>
@@ -54,12 +54,18 @@ Unicode input use `--password-utf8 <pw>`, `--password-env-utf8 <var>`,
 also auto-detects UTF-8, UTF-16LE, and UTF-16BE BOMs; console
 `--password-prompt` reads Unicode input directly.
 
+Adding `-v`/`--volume-size <bytes>` (accepting `k`/`m` suffixes) creates a
+multi-volume `.rk` archive split into sibling `<base>.k00`, `<base>.k01`, ...
+volumes plus the final `<base>.rk`.  Extraction and listing automatically
+load the sibling volumes for both plain and encrypted archives.
+
 Examples:
 
 ```
 rkarc create test.rk hello.txt data.bin
 rkarc create -m 11 test.rk hello.txt data.bin
 rkarc create -m 11 -e twofish-256 -p secret enc.rk hello.txt
+rkarc create -v 1m big.rk file1.bin file2.bin
 rkarc list -p secret enc.rk
 rkarc extract -p secret enc.rk out
 set RK_PASS=secret
@@ -103,6 +109,10 @@ rkarc extract setup.exe out
   passwords entered in WinRK on Windows.  Empty archives can be created
   (zero input files), and both unencrypted and encrypted SFX archives are
   supported.
+* Multi-volume `.rk` archives are supported: `extract`/`list` load sibling
+  `.k00`, `.k01`, ... volumes, and `create -v <bytes>` splits data and
+  metadata frames across volumes.  Legacy and encrypted multi-volume archives
+  are handled; multi-volume SFX archives are not implemented.
 * Compression and decompression support the standard WinRK archive codecs:
   - stored blocks (method 0, default),
   - PWCM (method 5) in `src/pwcmdec.c` - real context-mixing encoder,
@@ -130,8 +140,8 @@ rkarc extract setup.exe out
   `testdata/wrtest.txt`, and `testdata/dicttest.txt`. `tests/test_rkarc.py`
   also covers encryption, cipher roundtrips, SFX, empty archives and
   password-source options.
-* Limitations: multi-volume archives and codecs/handlers not used by the
-  standard WinRK profiles (BZip2/ZIP and other legacy external handlers) are
-  not implemented. Legacy archive extraction is supported; archive creation
-  continues to use the modern WinRK v2 container and codecs.
+* Limitations: codecs/handlers not used by the standard WinRK profiles
+  (BZip2/ZIP and other legacy external handlers) are not implemented.
+  Legacy archive extraction is supported; archive creation continues to use
+  the modern WinRK v2 container and codecs.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

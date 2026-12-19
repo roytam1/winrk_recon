@@ -54,6 +54,12 @@ SAMPLE_EXPECT = [
     ("method14.rk", "wrtest.txt"),
     ("method14_dict.rk", "dicttest.txt"),
 ]
+MULTI_PLAIN_HASHES = {
+    "a.bin": "9665620ee581b9f7060f71de27827b17cda83b4b48fadc1c18c24b59a48687cb",
+    "b.bin": "d9999b50beead1a1760d839fb282ae13a8e49ba9accd6eb296c40302ba35f47a",
+    "c.bin": "8636c9677997bc869b610edce1517b54da5482e6fe58595063761bad51b9f8cc",
+}
+MULTI_ENC_HASH = "b7c6e85f6220540e75f427c9fb0ba3935348b0fc970442b2187863dccca47e27"
 
 passed = 0
 failed = 0
@@ -94,6 +100,85 @@ def same_file(path, expected):
     return hashlib.sha256(Path(path).read_bytes()).digest() == hashlib.sha256(
         Path(expected).read_bytes()
     ).digest()
+
+
+def sha256_file(path):
+    if path is None:
+        return ""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_multivolume_samples():
+    with tempfile.TemporaryDirectory() as td:
+        res = run(["extract", TESTDATA / "multi_plain.rk", td])
+        ok = res.returncode == 0
+        for name, expected in MULTI_PLAIN_HASHES.items():
+            ok = ok and sha256_file(find_one(td, name)) == expected
+        check(ok, "extract multi-volume plain sample")
+
+    with tempfile.TemporaryDirectory() as td:
+        res = run(["extract", "-p", "testpass", TESTDATA / "multi_enc.rk", td])
+        check(
+            res.returncode == 0
+            and sha256_file(find_one(td, "secret.bin")) == MULTI_ENC_HASH,
+            "extract multi-volume encrypted sample",
+        )
+    res = run(["list", "-p", "testpass", TESTDATA / "multi_enc.rk"])
+    check(res.returncode == 0 and "secret.bin" in res.stdout,
+          "list multi-volume encrypted sample")
+    res = run(["list", "-p", "wrong", TESTDATA / "multi_enc.rk"])
+    check(res.returncode != 0, "reject wrong password on multi-volume sample")
+
+
+def test_multivolume_create():
+    with tempfile.TemporaryDirectory() as td:
+        arc = Path(td) / "plain.rk"
+        res = run(
+            ["create", "-v", "600", arc, TESTDATA / "wrtest.txt",
+             TESTDATA / "wrtest.bin"]
+        )
+        out = Path(td) / "out_plain"
+        ext = run(["extract", arc, out])
+        check(
+            res.returncode == 0
+            and (Path(td) / "plain.k00").exists()
+            and (Path(td) / "plain.k01").exists()
+            and ext.returncode == 0
+            and same_file(find_one(out, "wrtest.txt"), TESTDATA / "wrtest.txt")
+            and same_file(find_one(out, "wrtest.bin"), TESTDATA / "wrtest.bin"),
+            "create/extract multi-volume plain",
+        )
+
+        long_a = "longfile_a_" + ("a" * 60) + ".bin"
+        long_b = "longfile_b_" + ("b" * 60) + ".bin"
+        data_a = bytes((i * 73 + 11) & 255 for i in range(350))
+        data_b = bytes((i * 41 + 5) & 255 for i in range(350))
+        (Path(td) / long_a).write_bytes(data_a)
+        (Path(td) / long_b).write_bytes(data_b)
+        enc_arc = Path(td) / "enc.rk"
+        res = run(
+            ["create", "-e", "aes256", "-p", "testpass",
+             "--volume-size", "480", enc_arc,
+             Path(td) / long_a, Path(td) / long_b]
+        )
+        out2 = Path(td) / "out_enc"
+        ext = run(["extract", "-p", "testpass", enc_arc, out2])
+        fa = find_one(out2, long_a)
+        fb = find_one(out2, long_b)
+        check(
+            res.returncode == 0
+            and (Path(td) / "enc.k00").exists()
+            and (Path(td) / "enc.k01").exists()
+            and ext.returncode == 0
+            and fa is not None and fa.read_bytes() == data_a
+            and fb is not None and fb.read_bytes() == data_b,
+            "create/extract multi-volume encrypted",
+        )
+
+        suffix_arc = Path(td) / "suffix.rk"
+        res = run(["create", "-v", "1k", suffix_arc, TESTDATA / "wrtest.txt"])
+        check(res.returncode == 0 and suffix_arc.exists(),
+              "volume size suffix parsing")
 
 
 def test_samples():
@@ -334,6 +419,8 @@ def main():
         return 2
     test_samples()
     test_encrypted_samples()
+    test_multivolume_samples()
+    test_multivolume_create()
     test_create_roundtrip()
     test_encrypted_roundtrip()
     test_sfx()

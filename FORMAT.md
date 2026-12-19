@@ -186,8 +186,10 @@ Then, in separate passes over all fragments:
 
 #### Blocks section (`0xC2`)
 
-1. One `varint32` field0 per block (usually `0`).
-2. One `varint64` block offset per block, relative to the volume start.
+1. One `varint32` field0 per block: the index of the volume containing the
+   block's first frame (`0` for single-volume archives).
+2. One `varint64` block offset per block, relative to that volume's
+   `volume_start_offset`.
 
 ### Archive directory header (CD)
 
@@ -206,13 +208,13 @@ Immediately before the volume footer:
 | 4 | 2 | `0x0301` |
 | 6 | 2 | format version `0x0300` |
 | 8 | 4 | file count |
-| 12 | 4 | reserved (`0`) |
+| 12 | 4 | files section volume index |
 | 16 | 8 | files section offset |
 | 24 | 4 | fragment count |
-| 28 | 4 | reserved (`0`) |
+| 28 | 4 | fragments section volume index |
 | 32 | 8 | fragments section offset |
 | 40 | 4 | block count |
-| 44 | 4 | reserved (`0`) |
+| 44 | 4 | blocks section volume index |
 | 48 | 8 | blocks section offset |
 | 56 | 4 | flags (bit 0 = encrypted; commonly `0x100` plus feature bits) |
 | 60 | 8 | total archive size (unencrypted archives) |
@@ -256,6 +258,41 @@ The 20-byte checksum is SHA-1 over the volume bytes from
 
 The SHA-1 digest's five 32-bit state words are stored little-endian in the
 footer.
+
+### Multi-volume archives
+
+A multi-volume archive stores consecutive volumes in sibling files named
+`<base>.k00`, `<base>.k01`, ... followed by the final archive file
+`<base>.rk` (the final extension may differ for SFX).  The number of the final
+volume is its zero-based `volume index` stored in the footer; intermediate
+volume indices are `0..N-2`.  Each volume has its own 13-byte volume header,
+its own 46-byte footer with its index and SHA-1 checksum, and its own
+`volume_start_offset`.  The CD is in the final volume; its `total archive
+size` is the sum of all volume file sizes.
+
+The per-section volume-index fields in the CD (offsets `12`, `28`, `44`)
+identify which volume contains the section start, and the section offset is
+relative to that volume's `volume_start_offset`.  A logical data block or
+metadata section can be split across consecutive volume boundaries using
+frames:
+
+```
+frame = marker u8 | length u32 | payload[length] | length u32
+```
+
+- For a data block, the first frame uses `0xA0` (or `0xB0` if encrypted) and
+  continuation frames in following volumes use marker `+1` (`0xA1`/`0xB1`).
+- For metadata sections, the first frame uses the section marker
+  (`0xC2`/`0xC4`/`0xC6`, legacy `0xA2`/`0xA4`/`0xA6`, or `+0x10` when
+  encrypted) and continuation frames use marker `+1` (for example `C2 -> C3`
+  or `D6 -> D7`).
+- Frame chunks are concatenated across the volume boundary until the next
+  frame is not the continuation marker.  Encrypted streams are split on
+  16-byte block boundaries; the concatenated ciphertext is decrypted as one
+  padded stream before decompression.
+- The final volume can be smaller than the configured volume size or contain
+  only the CD/footer if earlier volumes filled up.  Intermediate volumes end
+  immediately before their 46-byte footer.
 
 ## 2. Encryption
 
@@ -477,6 +514,8 @@ modern WinRK v2 container/profile methods.
   `legacy_ppmz.rk`, `legacy_bslsb.rk`, `legacy_bsmsb.rk`,
   `legacy_store.rk`), encrypted legacy samples (`enc_square.rk`,
   `enc_rijndael*.rk`, `enc_twofish*.rk`), encrypted current salted samples
-  (`enccur_square.rk`, `enccur_rijndael*.rk`, `enccur_twofish*.rk`), all
-  with password `testpass`, and expected raw files (`wrtest.bin`,
-  `wrtest.txt`, `dicttest.txt`).
+  (`enccur_square.rk`, `enccur_rijndael*.rk`, `enccur_twofish*.rk`),
+  multi-volume samples (`multi_plain.k00`...`multi_plain.rk` and
+  `multi_enc.k00`...`multi_enc.rk`), all encrypted samples using password
+  `testpass`, and expected raw files (`wrtest.bin`, `wrtest.txt`,
+  `dicttest.txt`).
