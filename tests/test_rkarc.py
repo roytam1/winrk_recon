@@ -808,7 +808,7 @@ def test_text_side_channel():
         mfrag = int.from_bytes(mp[6:10], "little") if len(mp) >= 10 else 0
         check(
             res.returncode == 0 and ext.returncode == 0 and tst.returncode == 0
-            and len(mp) >= 10 and (mp[5] & 1) == 1 and mfrag >= 4
+            and len(mp) >= 10 and (mp[5] & 1) == 1 and mfrag >= 1
             and mp[10] == 0x80
             and same_file(find_one(mout, "lines.txt"), text)
             and same_file(find_one(mout, "all.bin"), raw)
@@ -929,6 +929,101 @@ def test_text_side_channel():
             and bad3.returncode != 0 and bad4.returncode != 0,
             "reject invalid side-channel combinations",
         )
+
+
+def test_adaptive_side_channel():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        long_file = t / "long.txt"
+        long_file.write_bytes(
+            b"a" * 67 + b"\n"
+            + (b"word " * 20).strip() + b"\n"
+            + b"x" * 255 + b"\n"
+            + b"y" * 256 + b"\n"
+            + (b"abcde " * 100).strip() + b"\n"
+            + b"z" * 300
+        )
+        indent_file = t / "indent.txt"
+        indent_file.write_bytes(
+            b"First line long enough\n"
+            b"    second line\n"
+            b"        deeper indented line\n"
+            b"   trailing indented partial"
+        )
+
+        def parse_wrapper(arc, legacy, inner):
+            data = arc.read_bytes()
+            ln = int.from_bytes(data[14:18], "little")
+            p = data[18:18 + ln]
+            pos = (7 if inner == 0 else (11 if inner == 1 else 4)) \
+                if legacy else 5
+            flags = p[pos]
+            pos += 1
+            frag_count = int.from_bytes(p[pos:pos + 4], "little")
+            pos += 4
+            pos += frag_count
+            if flags & 8:
+                while True:
+                    a = p[pos]
+                    pos += 1
+                    if a == 0:
+                        break
+                    b = p[pos]
+                    pos += 1
+                    if b == 0:
+                        break
+            frags = []
+            for _ in range(frag_count):
+                vals = list(int.from_bytes(p[pos + 4 * j:pos + 4 * j + 4],
+                                           "little") for j in range(4))
+                pos += 16
+                side = p[pos:pos + vals[0]]
+                pos += vals[0]
+                frags.append((vals, side))
+            sc0 = int.from_bytes(p[pos:pos + 4], "little")
+            sc1 = int.from_bytes(p[pos + 4:pos + 8], "little")
+            return flags, frags, sc0, sc1
+
+        cases = [
+            ("14", None, False),
+            ("rolz", 0, True),
+            ("ppmd", 1, True),
+            ("ppmz", 1, True),
+            ("bitstream-lsb", 3, True),
+            ("bitstream-msb", 4, True),
+        ]
+        for method, inner, legacy in cases:
+            label = "modern" if not legacy else f"legacy {method}"
+            long_arc = t / (label.replace(" ", "_") + "_long.rk")
+            opts = ["create", "-m", method, "--side-channel"]
+            if legacy:
+                opts = ["create", "--legacy", "-m", method,
+                        "--legacy-text", "2", "--side-channel"]
+            res = run(opts + [long_arc, long_file])
+            out = t / (label.replace(" ", "_") + "_long_out")
+            ext = run(["extract", long_arc, out])
+            flags, frags, sc0, sc1 = parse_wrapper(
+                long_arc, legacy, inner if inner is not None else 14)
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and same_file(find_one(out, "long.txt"), long_file)
+                and (flags & 1) == 1 and sc0 > 0
+                and any(v[0] > 4 for v, side in frags),
+                f"adaptive long-line arithmetic {label}",
+            )
+
+            ind_arc = t / (label.replace(" ", "_") + "_indent.rk")
+            res = run(opts + [ind_arc, indent_file])
+            out = t / (label.replace(" ", "_") + "_indent_out")
+            ext = run(["extract", ind_arc, out])
+            flags, frags, sc0, sc1 = parse_wrapper(
+                ind_arc, legacy, inner if inner is not None else 14)
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and same_file(find_one(out, "indent.txt"), indent_file)
+                and sc1 > 0 and any(v[2] > 0 for v, side in frags),
+                f"adaptive side stream B indentation {label}",
+            )
 
 
 def test_overlapping_custom_charset():
@@ -1179,6 +1274,7 @@ def main():
     test_legacy_create()
     test_legacy_text_wrapper()
     test_text_side_channel()
+    test_adaptive_side_channel()
     test_overlapping_custom_charset()
     test_sfx()
     test_multivolume_sfx()

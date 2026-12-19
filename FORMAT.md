@@ -114,12 +114,15 @@ Side-channel stream creation (`--side-channel` / `--text-side-channel` /
 `--formatting`, for both legacy `--legacy-text` wrappers and modern method
 14) emits the complex formatting branch (`flags` bit 0): multiple compressed
 fragments with the 16-byte descriptor and per-fragment arithmetic side
-buffer, the two auxiliary stream sizes, the auxiliary EOL stream compressed
-with the same inner method (raw variant without the text flag) or raw PPMdJ
-for modern method 14, and the main text token stream. The generated encoding
-uses the short raw-text fragment path with side stream A carrying EOL codes;
-the per-fragment arithmetic side buffer is a 4-byte zero placeholder because
-the long-line arithmetic branch is not selected, and side stream B is empty.
+buffer, the two auxiliary stream sizes, the auxiliary EOL stream and the
+auxiliary indentation stream compressed with the same inner method (raw
+variant without the text flag) or raw PPMdJ for modern method 14, and the
+main text token stream. The generated encoding uses host-aware formatting:
+side stream A carries EOL codes, leading spaces on indented lines are moved
+into side stream B, and long lines use the adaptive arithmetic formatting
+branch (per-fragment LapModel/BitModel decisions for line streaming and
+word-boundary anchoring) with a raw prefix/streaming segment for lines longer
+than the 8-bit anchor range.
 Side-channel creation also writes one container fragment record per generated
 wrapper fragment (all sharing the file's block, with cumulative fragment start
 offsets and per-fragment CRCs), so WinRK's block decompression driver invokes

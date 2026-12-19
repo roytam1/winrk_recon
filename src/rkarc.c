@@ -842,14 +842,15 @@ static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
     u8 *tokens = 0;
     u8 *main_stream = 0;
     u8 *side_stream = 0;
+    u8 *side_b_stream = 0;
     u8 *p = 0;
     u32 *chunk_sizes = 0;
     u32 *chunk_crcs = 0;
-    u32 toklen = 0, main_clen = 0, side_clen = 0;
+    u32 toklen = 0, main_clen = 0, side_clen = 0, side_b_clen = 0;
     u32 flags, prefix, inner, variant = 0;
     u32 outer = (u32)opts->text_outer;
     u32 range_len = 0;
-    u32 frag_count, i, pos, total, side_bytes = 0, off = 0;
+    u32 frag_count, i, pos, total, side_bytes = 0, off = 0, ar_off = 0;
     int plan_built = 0;
 
     *outlen = 0;
@@ -882,7 +883,7 @@ static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
     off = 0;
     for (i = 0; i < frag_count; ++i) {
         RkCrc fcrc;
-        u32 sz = plan.f10[i];
+        u32 sz = plan.out_lens[i];
         if (sz > fsz - off) goto fail;
         chunk_sizes[i] = sz;
         crc_init(&fcrc);
@@ -905,6 +906,12 @@ static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
         side_stream = legacy_encode_stream(method, plan.side_a,
                                            plan.side_a_len, 0, &side_clen);
         if (!side_stream) goto fail;
+    }
+    if (plan.side_b_len) {
+        side_b_stream = legacy_encode_stream(method, plan.side_b,
+                                             plan.side_b_len, 0,
+                                             &side_b_clen);
+        if (!side_b_stream) goto fail;
     }
 
     for (i = 0; i < frag_count; ++i) {
@@ -930,6 +937,8 @@ static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
     total += 8u;
     if (side_clen > 0xFFFFFFFFu - total) goto fail;
     total += side_clen;
+    if (side_b_clen > 0xFFFFFFFFu - total) goto fail;
+    total += side_b_clen;
     if (main_clen > 0xFFFFFFFFu - total) goto fail;
     total += main_clen;
 
@@ -973,16 +982,28 @@ static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
             p[pos++] = (u8)((v[k] >> 16) & 0xFFu);
             p[pos++] = (u8)((v[k] >> 24) & 0xFFu);
         }
-        for (k = 0; k < plan.f4[i]; ++k) p[pos++] = 0u;
+        if (plan.f4[i]) {
+            if (plan.f4[i] > plan.side_ar_len - ar_off) goto fail;
+            memcpy(p + pos, plan.side_ar + ar_off, (size_t)plan.f4[i]);
+            pos += plan.f4[i];
+            ar_off += plan.f4[i];
+        }
     }
     p[pos++] = (u8)(plan.side_a_len & 0xFFu);
     p[pos++] = (u8)((plan.side_a_len >> 8) & 0xFFu);
     p[pos++] = (u8)((plan.side_a_len >> 16) & 0xFFu);
     p[pos++] = (u8)((plan.side_a_len >> 24) & 0xFFu);
-    p[pos++] = 0; p[pos++] = 0; p[pos++] = 0; p[pos++] = 0;
+    p[pos++] = (u8)(plan.side_b_len & 0xFFu);
+    p[pos++] = (u8)((plan.side_b_len >> 8) & 0xFFu);
+    p[pos++] = (u8)((plan.side_b_len >> 16) & 0xFFu);
+    p[pos++] = (u8)((plan.side_b_len >> 24) & 0xFFu);
     if (side_clen) {
         memcpy(p + pos, side_stream, (size_t)side_clen);
         pos += side_clen;
+    }
+    if (side_b_clen) {
+        memcpy(p + pos, side_b_stream, (size_t)side_b_clen);
+        pos += side_b_clen;
     }
     if (main_clen) {
         memcpy(p + pos, main_stream, (size_t)main_clen);
@@ -999,6 +1020,7 @@ static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
     if (chunk_sizes) free(chunk_sizes);
     if (chunk_crcs) free(chunk_crcs);
     free(side_stream);
+    free(side_b_stream);
     free(main_stream);
     winrk_text_format_plan_free(&plan);
     return p;
@@ -1008,6 +1030,7 @@ fail:
     if (tokens) free(tokens);
     if (main_stream) free(main_stream);
     if (side_stream) free(side_stream);
+    if (side_b_stream) free(side_b_stream);
     if (chunk_sizes) free(chunk_sizes);
     if (chunk_crcs) free(chunk_crcs);
     if (p) free(p);

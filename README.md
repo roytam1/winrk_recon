@@ -92,9 +92,9 @@ created with:
   the descriptor's compressed bit);
 - `--side-channel` (aliases `--text-side-channel`, `--formatting`): emit
   the complex formatting branch (`flags` bit 0) with automatically generated
-  compressed fragment descriptors, per-fragment side-channel formatting
-  buffers and the auxiliary EOL stream; not combinable with
-  `--legacy-text-fragment`.
+  compressed fragment descriptors, adaptive long-line arithmetic decisions,
+  EOL side stream A, indentation side stream B and per-fragment formatting
+  side buffers; not combinable with `--legacy-text-fragment`.
 
 Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
 
@@ -105,8 +105,9 @@ Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
 - `--ppmd-order <1..16>`: model order (default `12`);
 - `--side-channel` (aliases `--text-side-channel`, `--formatting`): use the
   complex formatting branch (`flags` bit 0) and create its side-channel
-  streams and compressed per-fragment descriptors; container fragment
-  records are generated to match the wrapper fragments.
+  streams (including adaptive long-line arithmetic decisions and non-empty
+  indentation side stream B) and compressed per-fragment descriptors;
+  container fragment records are generated to match the wrapper fragments.
 
 If no custom charset is specified and the matching dictionary is available,
 method-14 creation automatically uses the legacy-style `0x80..0xff` custom
