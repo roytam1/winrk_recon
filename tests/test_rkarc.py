@@ -84,6 +84,8 @@ def run(args, input_text=None, env_extra=None):
         cwd=str(ROOT),
         input=input_text,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         env=env,
     )
@@ -1397,6 +1399,103 @@ def test_sfx_modification():
         )
 
 
+def test_unicode_filenames():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        d = t / "\u5de5\u4f5c\u76ee\u9304 \u0442\u0435\u0441\u0442"
+        d.mkdir()
+        f1 = d / "\u043f\u0440\u0438\u0432\u0435\u0442_\u043c\u0438\u0440 \U0001f600.txt"
+        f1.write_bytes(("Unicode file content\n" * 20).encode("utf-8"))
+        f2 = d / "caf\u00e9_\u0444\u0430\u0439\u043b.bin"
+        f2.write_bytes(bytes(range(256)) * 3)
+        f3 = d / "\u043d\u043e\u0432\u044b\u0439 \u0444\u0430\u0439\u043b.txt"
+        f3.write_bytes(b"new unicode file")
+        n1 = "\u043f\u0440\u0438\u0432\u0435\u0442_\u043c\u0438\u0440 \U0001f600.txt"
+        n2 = "caf\u00e9_\u0444\u0430\u0439\u043b.bin"
+        n3 = "\u043d\u043e\u0432\u044b\u0439 \u0444\u0430\u0439\u043b.txt"
+
+        def get_files(out):
+            got = {}
+            if out.exists():
+                for p in out.rglob("*"):
+                    if p.is_file():
+                        got[str(p.relative_to(out)).replace("\\", "/")] = p.read_bytes()
+            return got
+
+        arc = d / "\u0430\u0440\u0445\u0438\u0432 \u0442\u0435\u0441\u0442.rk"
+        res = run(["create", "-m", "11", arc, f1, f2])
+        listed = run(["list", arc])
+        out = d / "\u0440\u0430\u0441\u043f\u0430\u043a\u043e\u0432\u0430\u043d\u043e"
+        ext = run(["extract", arc, out])
+        got = get_files(out)
+        check(
+            res.returncode == 0 and listed.returncode == 0
+            and ext.returncode == 0
+            and n1 in listed.stdout and n2 in listed.stdout
+            and got == {n1: f1.read_bytes(), n2: f2.read_bytes()},
+            "Unicode filenames modern archive",
+        )
+
+        res = run(["append", arc, f3])
+        renamed = "\u043f\u0430\u043f\u043a\u0430/\u043f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u043d.txt"
+        res2 = run(["rename", arc, n1, renamed])
+        res3 = run(["delete", arc, n2])
+        out2 = d / "\u0432\u044b\u0432\u043e\u0434 \u0430\u0440\u0445\u0438\u0432\u0430"
+        ext = run(["extract", arc, out2])
+        got = get_files(out2)
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and res3.returncode == 0 and ext.returncode == 0
+            and sorted(got) == sorted([renamed, n3])
+            and got[renamed] == f1.read_bytes()
+            and got[n3] == f3.read_bytes(),
+            "Unicode filenames modification",
+        )
+
+        leg = d / "\u043b\u0435\u0433\u0430\u0441\u0438 \u0430\u0440\u0445\u0438\u0432.rk"
+        res = run(["create", "--legacy", "-m", "rolz", leg, f1, f2])
+        outl = d / "\u0432\u044b\u0432\u043e\u0434 \u043b\u0435\u0433\u0430\u0441\u0438"
+        ext = run(["extract", leg, outl])
+        got = get_files(outl)
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got == {n1: f1.read_bytes(), n2: f2.read_bytes()},
+            "Unicode filenames legacy archive",
+        )
+
+        stub = d / "stub \u0442\u0435\u0441\u0442.exe"
+        stub.write_bytes(b"MZ" + b"unicode sfx stub" * 30)
+        sfx = d / "\u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a \U0001f600.exe"
+        res = run(["create-sfx", "-m", "11", sfx, stub, f1, f2])
+        outs = d / "\u0432\u044b\u0432\u043e\u0434 sfx"
+        ext = run(["extract", sfx, outs])
+        got = get_files(outs)
+        res2 = run(["append", sfx, f3])
+        outs2 = d / "\u0432\u044b\u0432\u043e\u0434 sfx2"
+        ext2 = run(["extract", sfx, outs2])
+        got2 = get_files(outs2)
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got == {n1: f1.read_bytes(), n2: f2.read_bytes()}
+            and res2.returncode == 0 and ext2.returncode == 0
+            and got2 == {n1: f1.read_bytes(), n2: f2.read_bytes(),
+                         n3: f3.read_bytes()},
+            "Unicode filenames SFX modification",
+        )
+
+        pw = "\u043f\u0430\u0440\u043e\u043b\u044c \U0001f600"
+        enc = d / "\u043f\u0430\u0440\u043e\u043b\u044c.rk"
+        res = run(["create", "-m", "11", "-e", "square",
+                   "--password-utf8", pw, enc, f3])
+        oute = d / "\u0432\u044b\u0432\u043e\u0434 \u0448\u0438\u0444\u0440"
+        ext = run(["extract", "--password-utf8", pw, enc, oute])
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and get_files(oute) == {n3: f3.read_bytes()},
+            "Unicode direct password/path arguments",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -1597,6 +1696,7 @@ def main():
     test_overlapping_custom_charset()
     test_archive_modification()
     test_sfx_modification()
+    test_unicode_filenames()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()

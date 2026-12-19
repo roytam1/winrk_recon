@@ -90,6 +90,15 @@ Unicode input use `--password-utf8 <pw>`, `--password-env-utf8 <var>`,
 also auto-detects UTF-8, UTF-16LE, and UTF-16BE BOMs; console
 `--password-prompt` reads Unicode input directly.
 
+Command-line arguments are read from the Windows Unicode command line and
+handled as UTF-8 internally.  File and directory paths, archive member names,
+Unicode directories, spaces, and emoji/Cyrillic/non-ANSI names work regardless
+of the system ANSI code page. Member names are stored as UTF-8 strings;
+extraction decodes valid UTF-8 names as Unicode and falls back to the system
+ANSI code page for older/legacy archives containing ANSI-encoded names.
+Default `-p` password handling remains ANSI-code-page based unless a
+`--password-utf8` form is used.
+
 Adding `-v`/`--volume-size <bytes>` (accepting `k`/`m` suffixes) creates a
 multi-volume archive split into sibling `<base>.k00`, `<base>.k01`, ...
 volumes plus the final `<base>.rk`.  For `create-sfx`, volume 0 is the SFX
@@ -258,7 +267,8 @@ rkarc extract setup.exe out
   source format, compatible compression method, and cipher method when no
   overriding option is given.  SFX modification preserves the original stub
   and config block and rebuilds the executable wrapper around the new archive.
-  Portable Unicode member-name transcoding across arbitrary ANSI code pages
-  and higher-level compression profile controls remain outside the current
-  feature set.
+  Unicode paths/member names are handled through Windows wide-character
+  command-line and filesystem APIs with UTF-8 internal/archive names and an
+  ANSI-code-page fallback when reading legacy archives.  Higher-level
+  compression profile controls remain outside the current feature set.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

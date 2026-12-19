@@ -175,7 +175,10 @@ extends the leading-byte prefix family:
 
 In order:
 
-1. One NUL-terminated filename string per file.
+1. One NUL-terminated filename string per file. `rkarc` writes member names as
+   UTF-8 (ASCII names are byte-identical in every code page); when extracting
+   it uses strict UTF-8 decoding first and falls back to the system ANSI code
+   page for legacy archives with ANSI-encoded names.
 2. One `varint32` file attribute per file (DOS attributes, archive bit
    `0x20` is normally set).
 3. Four bytes per file: big-endian DOS/WinRK date word and time word:

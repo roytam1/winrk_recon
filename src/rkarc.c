@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <windows.h>
 
 typedef unsigned char u8;
@@ -144,6 +145,271 @@ static char *xstrdup(const char *s)
     char *p = (char*)xmalloc(n);
     memcpy(p, s, n);
     return p;
+}
+
+/* ---------------- UTF-8 / Unicode filesystem wrappers ---------------- */
+
+typedef struct {
+    DWORD dwFileAttributes;
+    DWORD nFileSizeLow;
+    DWORD nFileSizeHigh;
+    FILETIME ftLastWriteTime;
+    char cFileName[4096];
+} RkFindData;
+
+static WCHAR *rk_utf8_to_wide(const char *s)
+{
+    int n;
+    WCHAR *w;
+    if (!s) return 0;
+    n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, 0, 0);
+    if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, s, -1, 0, 0);
+    if (n <= 0) {
+        size_t i, len = strlen(s);
+        w = (WCHAR*)xmalloc((len + 1u) * sizeof(WCHAR));
+        for (i = 0; i <= len; ++i) w[i] = (WCHAR)(u8)s[i];
+        return w;
+    }
+    w = (WCHAR*)xmalloc((size_t)n * sizeof(WCHAR));
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, n) <= 0)
+        MultiByteToWideChar(CP_ACP, 0, s, -1, w, n);
+    return w;
+}
+
+static char *rk_wide_to_utf8_dup(const WCHAR *w)
+{
+    int n;
+    char *s;
+    if (!w) return 0;
+    n = WideCharToMultiByte(CP_UTF8, 0, w, -1, 0, 0, 0, 0);
+    if (n <= 0) return xstrdup("");
+    s = (char*)xmalloc((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, 0, 0);
+    return s;
+}
+
+static char *rk_utf8_to_acp_dup(const char *s)
+{
+    WCHAR *w = rk_utf8_to_wide(s);
+    int n;
+    char *out;
+    if (!w) return 0;
+    n = WideCharToMultiByte(CP_ACP, 0, w, -1, 0, 0, 0, 0);
+    if (n <= 0) { free(w); return xstrdup(s); }
+    out = (char*)xmalloc((size_t)n);
+    WideCharToMultiByte(CP_ACP, 0, w, -1, out, n, 0, 0);
+    free(w);
+    return out;
+}
+
+static void rk_copy_wide_name(const WCHAR *w, char *out, size_t cap)
+{
+    if (!cap) return;
+    if (!w) { out[0] = 0; return; }
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, 0, 0) <= 0)
+        out[0] = 0;
+    out[cap - 1u] = 0;
+}
+
+static FILE *rk_fopen(const char *path, const char *mode)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    WCHAR wm[16];
+    size_t i = 0;
+    FILE *f;
+    if (!wp) return 0;
+    while (mode && mode[i] && i + 1u < sizeof(wm) / sizeof(wm[0])) {
+        wm[i] = (WCHAR)(u8)mode[i];
+        ++i;
+    }
+    wm[i] = 0;
+    f = _wfopen(wp, wm);
+    free(wp);
+    return f;
+}
+
+static HANDLE rk_find_first(const char *pattern, RkFindData *out)
+{
+    WCHAR *wp = rk_utf8_to_wide(pattern);
+    WIN32_FIND_DATAW wfd;
+    HANDLE h;
+    if (!wp) return INVALID_HANDLE_VALUE;
+    h = FindFirstFileW(wp, &wfd);
+    free(wp);
+    if (h != INVALID_HANDLE_VALUE && out) {
+        out->dwFileAttributes = wfd.dwFileAttributes;
+        out->nFileSizeLow = wfd.nFileSizeLow;
+        out->nFileSizeHigh = wfd.nFileSizeHigh;
+        out->ftLastWriteTime = wfd.ftLastWriteTime;
+        rk_copy_wide_name(wfd.cFileName, out->cFileName,
+                          sizeof(out->cFileName));
+    }
+    return h;
+}
+
+static BOOL rk_find_next(HANDLE h, RkFindData *out)
+{
+    WIN32_FIND_DATAW wfd;
+    if (!FindNextFileW(h, &wfd)) return FALSE;
+    if (out) {
+        out->dwFileAttributes = wfd.dwFileAttributes;
+        out->nFileSizeLow = wfd.nFileSizeLow;
+        out->nFileSizeHigh = wfd.nFileSizeHigh;
+        out->ftLastWriteTime = wfd.ftLastWriteTime;
+        rk_copy_wide_name(wfd.cFileName, out->cFileName,
+                          sizeof(out->cFileName));
+    }
+    return TRUE;
+}
+
+static DWORD rk_get_attr(const char *path)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    DWORD a;
+    if (!wp) return INVALID_FILE_ATTRIBUTES;
+    a = GetFileAttributesW(wp);
+    free(wp);
+    return a;
+}
+
+static BOOL rk_set_attr(const char *path, DWORD attr)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    BOOL r;
+    if (!wp) return FALSE;
+    r = SetFileAttributesW(wp, attr);
+    free(wp);
+    return r;
+}
+
+static BOOL rk_create_dir(const char *path, LPSECURITY_ATTRIBUTES sa)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    BOOL r;
+    (void)sa;
+    if (!wp) return FALSE;
+    r = CreateDirectoryW(wp, 0);
+    free(wp);
+    return r;
+}
+
+static BOOL rk_remove_dir(const char *path)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    BOOL r;
+    if (!wp) return FALSE;
+    r = RemoveDirectoryW(wp);
+    free(wp);
+    return r;
+}
+
+static BOOL rk_delete_file(const char *path)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    BOOL r;
+    if (!wp) return FALSE;
+    r = DeleteFileW(wp);
+    free(wp);
+    return r;
+}
+
+static BOOL rk_remove_file(const char *path)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    BOOL r;
+    if (!wp) return FALSE;
+    r = DeleteFileW(wp);
+    free(wp);
+    return r;
+}
+
+static int rk_rename_file(const char *oldpath, const char *newpath)
+{
+    WCHAR *wo = rk_utf8_to_wide(oldpath);
+    WCHAR *wn = rk_utf8_to_wide(newpath);
+    int r = -1;
+    if (wo && wn && MoveFileExW(wo, wn, 0)) r = 0;
+    free(wo);
+    free(wn);
+    return r;
+}
+
+static BOOL rk_move_file(const char *src, const char *dst)
+{
+    WCHAR *ws = rk_utf8_to_wide(src);
+    WCHAR *wd = rk_utf8_to_wide(dst);
+    BOOL r = FALSE;
+    if (ws && wd) r = MoveFileW(ws, wd);
+    free(ws);
+    free(wd);
+    return r;
+}
+
+static BOOL rk_move_file_ex(const char *src, const char *dst, DWORD flags)
+{
+    WCHAR *ws = rk_utf8_to_wide(src);
+    WCHAR *wd = rk_utf8_to_wide(dst);
+    BOOL r = FALSE;
+    if (ws && wd) r = MoveFileExW(ws, wd, flags);
+    free(ws);
+    free(wd);
+    return r;
+}
+
+static BOOL rk_copy_file(const char *src, const char *dst, BOOL fail_if_exists)
+{
+    WCHAR *ws = rk_utf8_to_wide(src);
+    WCHAR *wd = rk_utf8_to_wide(dst);
+    BOOL r = FALSE;
+    if (ws && wd) r = CopyFileW(ws, wd, fail_if_exists);
+    free(ws);
+    free(wd);
+    return r;
+}
+
+static HANDLE rk_create_file(const char *path, DWORD access, DWORD share,
+                             LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                             DWORD flags, HANDLE tmpl)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (wp) {
+        h = CreateFileW(wp, access, share, sa, disp, flags, tmpl);
+        free(wp);
+    }
+    return h;
+}
+
+static DWORD rk_get_cwd(DWORD cap, char *buf)
+{
+    WCHAR wd[4096];
+    DWORD n = GetCurrentDirectoryW(sizeof(wd) / sizeof(wd[0]), wd);
+    int m;
+    if (n == 0u || n >= sizeof(wd) / sizeof(wd[0])) return 0u;
+    m = WideCharToMultiByte(CP_UTF8, 0, wd, -1, buf, (int)cap, 0, 0);
+    if (m <= 0) return 0u;
+    return (DWORD)(strlen(buf) + 1u);
+}
+
+static BOOL rk_set_cwd(const char *path)
+{
+    WCHAR *wp = rk_utf8_to_wide(path);
+    BOOL r;
+    if (!wp) return FALSE;
+    r = SetCurrentDirectoryW(wp);
+    free(wp);
+    return r;
+}
+
+static DWORD rk_get_temp(char *buf, DWORD cap)
+{
+    WCHAR wt[4096];
+    DWORD n = GetTempPathW(sizeof(wt) / sizeof(wt[0]), wt);
+    int m;
+    if (n == 0u || n >= sizeof(wt) / sizeof(wt[0])) return 0u;
+    m = WideCharToMultiByte(CP_UTF8, 0, wt, -1, buf, (int)cap, 0, 0);
+    if (m <= 0) return 0u;
+    return (DWORD)(strlen(buf) + 1u - 1u);
 }
 
 /* ---------------- little endian file helpers ---------------- */
@@ -1315,11 +1581,11 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
-        WIN32_FIND_DATAA fd;
+        RkFindData fd;
         HANDLE hf;
         u32 szlo, szhi;
 
-        hf = FindFirstFileA(path, &fd);
+        hf = rk_find_first(path, &fd);
         if (hf == INVALID_HANDLE_VALUE) {
             fprintf(stderr, "rkarc: cannot find '%s'\n", path);
             goto done;
@@ -1374,7 +1640,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         }
     }
 
-    out = fopen(arcname, "w+b");
+    out = rk_fopen(arcname, "w+b");
     if (!out) {
         fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
         goto done;
@@ -1383,7 +1649,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     base_offset.lo = 0;
     base_offset.hi = 0;
     if (sfx_template) {
-        FILE *tf = fopen(sfx_template, "rb");
+        FILE *tf = rk_fopen(sfx_template, "rb");
         u8 cbuf[16384];
         size_t got;
         long pos;
@@ -1421,7 +1687,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         u32 plen;
         long pos;
 
-        in = fopen(names[i], "rb");
+        in = rk_fopen(names[i], "rb");
         if (!in) {
             fclose(out);
             fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]);
@@ -1836,13 +2102,13 @@ static char *rk_temp_volume_name(const char *arcname, u32 idx)
 static int vw_open_volume(RkVolWriter *vw)
 {
     char *nm = rk_temp_volume_name(vw->arcname, vw->index);
-    FILE *f = fopen(nm, "w+b");
+    FILE *f = rk_fopen(nm, "w+b");
     free(nm);
     if (!f) return 0;
     vw->base.lo = 0;
     vw->base.hi = 0;
     if (vw->index == 0 && vw->is_sfx) {
-        FILE *tf = fopen(vw->sfx_template, "rb");
+        FILE *tf = rk_fopen(vw->sfx_template, "rb");
         u8 cbuf[16384];
         size_t got;
         long pos;
@@ -2023,7 +2289,7 @@ static void rk_cleanup_stale_volumes(const char *arcname, u32 keep_count)
     char *pattern;
     char *base_name;
     const char *fname_base;
-    WIN32_FIND_DATAA fd;
+    RkFindData fd;
     HANDLE hf;
     len = strlen(arcname);
     base_len = len;
@@ -2043,7 +2309,7 @@ static void rk_cleanup_stale_volumes(const char *arcname, u32 keep_count)
     pattern = (char*)xmalloc(base_len + 5u);
     memcpy(pattern, arcname, base_len);
     strcpy(pattern + base_len, ".k*");
-    hf = FindFirstFileA(pattern, &fd);
+    hf = rk_find_first(pattern, &fd);
     if (hf != INVALID_HANDLE_VALUE) {
         do {
             if (strlen(fd.cFileName) >= name_len + 2u &&
@@ -2070,12 +2336,12 @@ static void rk_cleanup_stale_volumes(const char *arcname, u32 keep_count)
                         if (dlen + strlen(fd.cFileName) < sizeof(full)) {
                             if (dlen) memcpy(full, base_name, dlen);
                             strcpy(full + dlen, fd.cFileName);
-                            DeleteFileA(full);
+                            rk_delete_file(full);
                         }
                     }
                 }
             }
-        } while (FindNextFileA(hf, &fd));
+        } while (rk_find_next(hf, &fd));
         FindClose(hf);
     }
     free(pattern);
@@ -2348,10 +2614,10 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
-        WIN32_FIND_DATAA fd;
+        RkFindData fd;
         HANDLE hf;
         u32 szlo, szhi;
-        hf = FindFirstFileA(path, &fd);
+        hf = rk_find_first(path, &fd);
         if (hf == INVALID_HANDLE_VALUE) {
             fprintf(stderr, "rkarc: cannot find '%s'\n", path);
             goto done;
@@ -2422,7 +2688,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         u8 *raw;
         u8 *payload;
         u32 plen = 0;
-        in = fopen(names[i], "rb");
+        in = rk_fopen(names[i], "rb");
         if (!in) {
             fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]);
             goto done;
@@ -2573,8 +2839,8 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         u32 last_idx = total_vols - 1u;
         if (vw.is_sfx) {
             char *tmp0 = rk_temp_volume_name(arcname, 0u);
-            remove(arcname);
-            if (rename(tmp0, arcname) != 0) {
+            rk_remove_file(arcname);
+            if (rk_rename_file(tmp0, arcname) != 0) {
                 fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
                 free(tmp0);
                 goto done;
@@ -2583,8 +2849,8 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
             if (last_idx > 0u) {
                 char *tmpf = rk_temp_volume_name(arcname, last_idx);
                 char *finalr = rk_replace_ext(arcname, ".rk");
-                remove(finalr);
-                if (rename(tmpf, finalr) != 0) {
+                rk_remove_file(finalr);
+                if (rk_rename_file(tmpf, finalr) != 0) {
                     fprintf(stderr, "rkarc: cannot create '%s'\n", finalr);
                     free(tmpf); free(finalr);
                     goto done;
@@ -2593,8 +2859,8 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
             }
         } else {
             char *tmp = rk_temp_volume_name(arcname, last_idx);
-            remove(arcname);
-            if (rename(tmp, arcname) != 0) {
+            rk_remove_file(arcname);
+            if (rk_rename_file(tmp, arcname) != 0) {
                 fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
                 free(tmp);
                 goto done;
@@ -2755,11 +3021,11 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
-        WIN32_FIND_DATAA fd;
+        RkFindData fd;
         HANDLE hf;
         u32 szlo, szhi;
 
-        hf = FindFirstFileA(path, &fd);
+        hf = rk_find_first(path, &fd);
         if (hf == INVALID_HANDLE_VALUE) {
             fprintf(stderr, "rkarc: cannot find '%s'\n", path);
             goto done;
@@ -2815,7 +3081,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
         }
     }
 
-    out = fopen(arcname, "w+b");
+    out = rk_fopen(arcname, "w+b");
     if (!out) {
         fprintf(stderr, "rkarc: cannot create '%s'\n", arcname);
         goto done;
@@ -2824,7 +3090,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     base_offset.lo = 0;
     base_offset.hi = 0;
     if (sfx_template) {
-        FILE *tf = fopen(sfx_template, "rb");
+        FILE *tf = rk_fopen(sfx_template, "rb");
         u8 cbuf[16384];
         size_t got;
         long pos;
@@ -2872,7 +3138,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             fput32le(out, payload_len);
             fputc(0, out);
             fputc(0, out);
-            in = fopen(names[i], "rb");
+            in = rk_fopen(names[i], "rb");
             if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
             while (total_read < files[i].size.lo) {
                 u32 want = files[i].size.lo - total_read;
@@ -2892,7 +3158,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             u8 *raw;
             u8 *payload = 0;
             int payload_alloc = 0;
-            in = fopen(names[i], "rb");
+            in = rk_fopen(names[i], "rb");
             if (!in) { fclose(out); fprintf(stderr, "rkarc: cannot open '%s'\n", names[i]); goto done; }
             raw = (u8*)xmalloc(fsz ? fsz : 1);
             if (fsz && fread(raw, 1, fsz, in) != fsz) {
@@ -3072,7 +3338,7 @@ done:
 /* ---------------- archive modification support ---------------- */
 static u8 *read_whole_file(const char *path, u32 *lenp)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = rk_fopen(path, "rb");
     long n;
     u8 *buf;
     if (!f) return 0;
@@ -3113,7 +3379,7 @@ static char *rk_volume_name(const char *arcname, u32 idx, u32 nvols)
 
 static int rk_file_footer_index(const char *path, u32 *idx_out)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = rk_fopen(path, "rb");
     u8 foot[46];
     long sz;
     if (!f) return 0;
@@ -3395,7 +3661,7 @@ static int mkdirs_for(char *fullpath)
             char save = *p;
             if (p != fullpath && !(p[-1] == ':')) {
                 *p = 0;
-                CreateDirectoryA(fullpath, 0);
+                rk_create_dir(fullpath, 0);
                 *p = save;
             }
         }
@@ -3849,7 +4115,7 @@ static void rk_apply_member_metadata(const char *path, const u8 t4[4], u32 attr)
         st.wSecond = (WORD)((t & 0x1Fu) * 2u);
         if (st.wMonth >= 1 && st.wMonth <= 12 && st.wDay >= 1 &&
             SystemTimeToFileTime(&st, &ft)) {
-            h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+            h = rk_create_file(path, FILE_WRITE_ATTRIBUTES,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             0, OPEN_EXISTING, 0, 0);
             if (h != INVALID_HANDLE_VALUE) {
@@ -3861,7 +4127,7 @@ static void rk_apply_member_metadata(const char *path, const u8 t4[4], u32 attr)
     if (attr != 0u) {
         DWORD a = (DWORD)(attr & 0xFFFFu);
         if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0u) a &= ~FILE_ATTRIBUTE_DIRECTORY;
-        if (a != 0u) SetFileAttributesA(path, a);
+        if (a != 0u) rk_set_attr(path, a);
     }
 }
 
@@ -4243,7 +4509,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
     }
 
     /* extract files */
-    if (dest && *dest) CreateDirectoryA(dest, 0);
+    if (dest && *dest) rk_create_dir(dest, 0);
     for (i = 0; i < nfiles; i++) {
         char full[4096];
         char *nm = files[i].name ? files[i].name : (char*)"file";
@@ -4264,7 +4530,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
             strcpy(full, nm);
         }
         mkdirs_for(full);
-        of = fopen(full, "wb");
+        of = rk_fopen(full, "wb");
         if (!of) { fprintf(stderr, "rkarc: cannot create '%s'\n", full); goto bad; }
         fclose(of);
         for (j = 0; j < nfrags; j++) {
@@ -4297,7 +4563,7 @@ static int cmd_extract_or_list(const char *arcname, const char *dest,
                     fprintf(stderr, "rkarc: warning: CRC mismatch for '%s'\n", nm);
                 }
             }
-            of = fopen(full, "r+b");
+            of = rk_fopen(full, "r+b");
             if (!of) { free(blockdata); goto bad; }
             if (fseek(of, (long)frags[j].start.lo, SEEK_SET) != 0) { fclose(of); free(blockdata); goto bad; }
             if (frags[j].size.lo && fwrite(blockdata + slice_off, 1, frags[j].size.lo, of) != frags[j].size.lo) {
@@ -4453,7 +4719,7 @@ static char *password_read_file(const char *path, int force_utf8, int *is_utf8)
     unsigned char *raw;
     char *result;
     *is_utf8 = 0;
-    f = fopen(path, "rb");
+    f = rk_fopen(path, "rb");
     if (!f) return 0;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
     n = ftell(f);
@@ -4539,7 +4805,8 @@ static int password_option(int argc, char **argv, int *argi,
     }
     if (r > 0) {
         if (*owned) { free(*owned); *owned = 0; }
-        *password = val;
+        *owned = rk_utf8_to_acp_dup(val);
+        *password = *owned ? *owned : val;
         *is_utf8 = 0;
         return 1;
     }
@@ -4863,15 +5130,15 @@ static int parse_modify_options(int argc, char **argv, int *argi,
 
 static char *rk_full_path_dup(const char *path)
 {
-    DWORD n = GetFullPathNameA(path, 0, 0, 0);
-    char *buf;
-    if (n == 0) return xstrdup(path);
-    buf = (char*)xmalloc((size_t)n + 1u);
-    if (GetFullPathNameA(path, n + 1u, buf, 0) == 0) {
-        free(buf);
+    WCHAR *wp = rk_utf8_to_wide(path);
+    WCHAR wbuf[4096];
+    DWORD n;
+    if (!wp) return xstrdup(path);
+    n = GetFullPathNameW(wp, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])), wbuf, 0);
+    free(wp);
+    if (n == 0u || n >= sizeof(wbuf) / sizeof(wbuf[0]))
         return xstrdup(path);
-    }
-    return buf;
+    return rk_wide_to_utf8_dup(wbuf);
 }
 
 static int rk_ends_with_rk(const char *p)
@@ -4912,20 +5179,20 @@ static int rk_join_path(char *out, size_t cap, const char *a, const char *b)
 
 static void rk_clear_readonly_attr(const char *path)
 {
-    DWORD a = GetFileAttributesA(path);
+    DWORD a = rk_get_attr(path);
     if (a == INVALID_FILE_ATTRIBUTES) return;
     if (a & FILE_ATTRIBUTE_READONLY)
-        SetFileAttributesA(path, a & ~FILE_ATTRIBUTE_READONLY);
+        rk_set_attr(path, a & ~FILE_ATTRIBUTE_READONLY);
 }
 
 static int rk_remove_tree(const char *root)
 {
     char pattern[4096];
     HANDLE h;
-    WIN32_FIND_DATAA fd;
+    RkFindData fd;
     int ok = 1;
     if (!rk_join_path(pattern, sizeof(pattern), root, "*")) return 0;
-    h = FindFirstFileA(pattern, &fd);
+    h = rk_find_first(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             char full[4096];
@@ -4938,24 +5205,24 @@ static int rk_remove_tree(const char *root)
             }
             a = fd.dwFileAttributes;
             if (a & FILE_ATTRIBUTE_READONLY)
-                SetFileAttributesA(full, a & ~FILE_ATTRIBUTE_READONLY);
+                rk_set_attr(full, a & ~FILE_ATTRIBUTE_READONLY);
             if (a & FILE_ATTRIBUTE_DIRECTORY) {
                 if (!rk_remove_tree(full)) ok = 0;
             } else {
-                if (!DeleteFileA(full)) ok = 0;
+                if (!rk_delete_file(full)) ok = 0;
             }
-        } while (FindNextFileA(h, &fd));
+        } while (rk_find_next(h, &fd));
         FindClose(h);
     }
     rk_clear_readonly_attr(root);
-    if (!RemoveDirectoryA(root)) ok = 0;
+    if (!rk_remove_dir(root)) ok = 0;
     return ok;
 }
 
 static char *rk_create_temp_dir(void)
 {
     char tmp[4096];
-    DWORD n = GetTempPathA((DWORD)sizeof(tmp), tmp);
+    DWORD n = rk_get_temp(tmp, (DWORD)sizeof(tmp));
     DWORD pid = GetCurrentProcessId();
     DWORD tick = GetTickCount();
     u32 i;
@@ -4971,7 +5238,7 @@ static char *rk_create_temp_dir(void)
         if (l + 64u >= sizeof(path)) return 0;
         sprintf(path, "%s~rkarc_mod_%lu_%lu_%u", tmp,
                 (unsigned long)pid, (unsigned long)tick, (unsigned)i);
-        if (CreateDirectoryA(path, 0)) return xstrdup(path);
+        if (rk_create_dir(path, 0)) return xstrdup(path);
         if (GetLastError() != ERROR_ALREADY_EXISTS) return 0;
     }
     return 0;
@@ -4979,8 +5246,8 @@ static char *rk_create_temp_dir(void)
 
 static int rk_copy_file_replace(const char *src, const char *dst)
 {
-    if (!CopyFileA(src, dst, FALSE)) {
-        if (!MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING))
+    if (!rk_copy_file(src, dst, FALSE)) {
+        if (!rk_move_file_ex(src, dst, MOVEFILE_REPLACE_EXISTING))
             return 0;
     }
     return 1;
@@ -4988,14 +5255,14 @@ static int rk_copy_file_replace(const char *src, const char *dst)
 
 static int rk_move_file_replace(const char *src, const char *dst)
 {
-    if (GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES) {
+    if (rk_get_attr(dst) != INVALID_FILE_ATTRIBUTES) {
         rk_clear_readonly_attr(dst);
-        DeleteFileA(dst);
+        rk_delete_file(dst);
     }
-    if (MoveFileA(src, dst)) return 1;
-    if (CopyFileA(src, dst, FALSE)) {
+    if (rk_move_file(src, dst)) return 1;
+    if (rk_copy_file(src, dst, FALSE)) {
         rk_clear_readonly_attr(src);
-        DeleteFileA(src);
+        rk_delete_file(src);
         return 1;
     }
     return 0;
@@ -5028,8 +5295,8 @@ static char *rk_make_temp_archive(const char *dst_arc)
         strcpy(k00, path);
         strcat(path, ".rk");
         strcat(k00, ".k00");
-        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(k00) == INVALID_FILE_ATTRIBUTES)
+        if (rk_get_attr(path) == INVALID_FILE_ATTRIBUTES &&
+            rk_get_attr(k00) == INVALID_FILE_ATTRIBUTES)
             return xstrdup(path);
     }
     return 0;
@@ -5041,7 +5308,7 @@ static int rk_move_archive_output(const char *tmp_arc, const char *dst_arc)
     char *tmp_stem;
     char *dst_stem;
     HANDLE h;
-    WIN32_FIND_DATAA fd;
+    RkFindData fd;
     u32 i;
     int ok = 1;
     tmp_stem = rk_replace_ext(tmp_arc, "");
@@ -5053,7 +5320,7 @@ static int rk_move_archive_output(const char *tmp_arc, const char *dst_arc)
         free(tmp_stem); free(dst_stem); return 0;
     }
     sprintf(wildcard, "%s.k??", dst_stem);
-    h = FindFirstFileA(wildcard, &fd);
+    h = rk_find_first(wildcard, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         char dst_dir[4096];
         const char *sl = strrchr(dst_arc, '\\');
@@ -5073,9 +5340,9 @@ static int rk_move_archive_output(const char *tmp_arc, const char *dst_arc)
                 continue;
             if (rk_join_path(full, sizeof(full), dst_dir, fd.cFileName)) {
                 rk_clear_readonly_attr(full);
-                DeleteFileA(full);
+                rk_delete_file(full);
             }
-        } while (FindNextFileA(h, &fd));
+        } while (rk_find_next(h, &fd));
         FindClose(h);
     }
     for (i = 0; i < 4096u; ++i) {
@@ -5083,7 +5350,7 @@ static int rk_move_archive_output(const char *tmp_arc, const char *dst_arc)
         if (strlen(tmp_stem) + 8u >= sizeof(sv) ||
             strlen(dst_stem) + 8u >= sizeof(dv)) { ok = 0; break; }
         sprintf(sv, "%s.k%02u", tmp_stem, (unsigned)i);
-        if (GetFileAttributesA(sv) == INVALID_FILE_ATTRIBUTES) break;
+        if (rk_get_attr(sv) == INVALID_FILE_ATTRIBUTES) break;
         sprintf(dv, "%s.k%02u", dst_stem, (unsigned)i);
         if (!rk_move_file_replace(sv, dv)) { ok = 0; break; }
     }
@@ -5118,11 +5385,11 @@ static int rk_collect_walk(const char *root, const char *rel,
     char dirfull[4096];
     char pattern[4096];
     HANDLE h;
-    WIN32_FIND_DATAA fd;
+    RkFindData fd;
     int ok = 1;
     if (!rk_join_path(dirfull, sizeof(dirfull), root, rel)) return 0;
     if (!rk_join_path(pattern, sizeof(pattern), dirfull, "*")) return 0;
-    h = FindFirstFileA(pattern, &fd);
+    h = rk_find_first(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) return 1;
     do {
         char relnew[4096];
@@ -5144,7 +5411,7 @@ static int rk_collect_walk(const char *root, const char *rel,
             (void)full;
             if (!rk_collect_add(list, count, cap, relnew)) ok = 0;
         }
-    } while (FindNextFileA(h, &fd));
+    } while (rk_find_next(h, &fd));
     FindClose(h);
     return ok;
 }
@@ -5286,9 +5553,9 @@ static char *rk_make_temp_sfx(const char *reference, const char *ext)
         sprintf(path, "%s%s", stem, ext);
         sprintf(k00, "%s.k00", stem);
         sprintf(rkp, "%s.rk", stem);
-        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(k00) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(rkp) == INVALID_FILE_ATTRIBUTES)
+        if (rk_get_attr(path) == INVALID_FILE_ATTRIBUTES &&
+            rk_get_attr(k00) == INVALID_FILE_ATTRIBUTES &&
+            rk_get_attr(rkp) == INVALID_FILE_ATTRIBUTES)
             return xstrdup(path);
     }
     return 0;
@@ -5304,7 +5571,7 @@ static char *rk_find_sfx_vol0(const char *src_full)
     if (!rk_file_footer_index(src_full, &fidx) || fidx == 0u) return 0;
     {
         char *k00 = rk_replace_ext(src_full, ".k00");
-        DWORD a = k00 ? GetFileAttributesA(k00) : INVALID_FILE_ATTRIBUTES;
+        DWORD a = k00 ? rk_get_attr(k00) : INVALID_FILE_ATTRIBUTES;
         free(k00);
         if (a != INVALID_FILE_ATTRIBUTES) return 0;
     }
@@ -5314,7 +5581,7 @@ static char *rk_find_sfx_vol0(const char *src_full)
         for (i = 0; i < 2; ++i) {
             char *cand = rk_replace_ext(src_full, exts[i]);
             u32 idx = 0;
-            if (cand && GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES &&
+            if (cand && rk_get_attr(cand) != INVALID_FILE_ATTRIBUTES &&
                 rk_file_footer_index(cand, &idx) && idx == 0u)
                 return cand;
             free(cand);
@@ -5346,11 +5613,11 @@ static char *rk_extract_sfx_prefix(const char *vol0_path, const char *dir)
     outpath = (char*)xmalloc(strlen(dir) + 32u);
     if (!outpath) { free(data); return 0; }
     sprintf(outpath, "%s\\sfx_prefix.bin", dir);
-    f = fopen(outpath, "wb");
+    f = rk_fopen(outpath, "wb");
     if (!f) { free(outpath); free(data); return 0; }
     if (base.lo && fwrite(data, 1, (size_t)base.lo, f) != (size_t)base.lo) {
         fclose(f);
-        remove(outpath);
+        rk_remove_file(outpath);
         free(outpath);
         free(data);
         return 0;
@@ -5367,7 +5634,7 @@ static int rk_move_sfx_output(const char *tmp_vol0, const char *dst_vol0,
     char *dst_stem = rk_replace_ext(dst_vol0, "");
     char wildcard[4096];
     HANDLE h;
-    WIN32_FIND_DATAA fd;
+    RkFindData fd;
     u32 i;
     int ok = 1;
     if (!tmp_stem || !dst_stem) {
@@ -5378,7 +5645,7 @@ static int rk_move_sfx_output(const char *tmp_vol0, const char *dst_vol0,
         char chk[4096];
         if (strlen(tmp_stem) + 4u < sizeof(chk)) {
             sprintf(chk, "%s.rk", tmp_stem);
-            multi_out = (GetFileAttributesA(chk) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+            multi_out = (rk_get_attr(chk) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
         } else {
             multi_out = 0;
         }
@@ -5386,7 +5653,7 @@ static int rk_move_sfx_output(const char *tmp_vol0, const char *dst_vol0,
     /* Remove old destination volume files. */
     if (strlen(dst_stem) + 6u < sizeof(wildcard)) {
         sprintf(wildcard, "%s.k??", dst_stem);
-        h = FindFirstFileA(wildcard, &fd);
+        h = rk_find_first(wildcard, &fd);
         if (h != INVALID_HANDLE_VALUE) {
             const char *sl = strrchr(dst_vol0, '\\');
             const char *sl2 = strrchr(dst_vol0, '/');
@@ -5405,16 +5672,16 @@ static int rk_move_sfx_output(const char *tmp_vol0, const char *dst_vol0,
                     continue;
                 if (rk_join_path(full, sizeof(full), dir, fd.cFileName)) {
                     rk_clear_readonly_attr(full);
-                    DeleteFileA(full);
+                    rk_delete_file(full);
                 }
-            } while (FindNextFileA(h, &fd));
+            } while (rk_find_next(h, &fd));
             FindClose(h);
         }
         {
             char dst_rk[4096];
             sprintf(dst_rk, "%s.rk", dst_stem);
             rk_clear_readonly_attr(dst_rk);
-            DeleteFileA(dst_rk);
+            rk_delete_file(dst_rk);
         }
     }
     /* Move intermediate SFX volumes .k01 .. .kNN. */
@@ -5423,10 +5690,10 @@ static int rk_move_sfx_output(const char *tmp_vol0, const char *dst_vol0,
         if (strlen(tmp_stem) + 8u >= sizeof(sv) ||
             strlen(dst_stem) + 8u >= sizeof(dv)) { ok = 0; break; }
         sprintf(sv, "%s.k%02u", tmp_stem, (unsigned)i);
-        if (GetFileAttributesA(sv) == INVALID_FILE_ATTRIBUTES) break;
+        if (rk_get_attr(sv) == INVALID_FILE_ATTRIBUTES) break;
         if (!multi_out) {
             rk_clear_readonly_attr(sv);
-            DeleteFileA(sv);
+            rk_delete_file(sv);
             continue;
         }
         sprintf(dv, "%s.k%02u", dst_stem, (unsigned)i);
@@ -5454,7 +5721,7 @@ static void rk_cleanup_temp_output(const char *tmp_arc)
     u32 i;
     if (!tmp_arc) return;
     rk_clear_readonly_attr(tmp_arc);
-    DeleteFileA(tmp_arc);
+    rk_delete_file(tmp_arc);
     stem = rk_replace_ext(tmp_arc, "");
     if (!stem) return;
     {
@@ -5462,16 +5729,16 @@ static void rk_cleanup_temp_output(const char *tmp_arc)
         if (strlen(stem) + 4u < sizeof(rkp)) {
             sprintf(rkp, "%s.rk", stem);
             rk_clear_readonly_attr(rkp);
-            DeleteFileA(rkp);
+            rk_delete_file(rkp);
         }
     }
     for (i = 0; i < 4096u; ++i) {
         char path[4096];
         if (strlen(stem) + 8u >= sizeof(path)) break;
         sprintf(path, "%s.k%02u", stem, (unsigned)i);
-        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+        if (rk_get_attr(path) != INVALID_FILE_ATTRIBUTES) {
             rk_clear_readonly_attr(path);
-            DeleteFileA(path);
+            rk_delete_file(path);
         }
     }
     free(stem);
@@ -5538,7 +5805,7 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
         fprintf(stderr, "rkarc: source and destination are the same file\n");
         goto done;
     }
-    if (GetFileAttributesA(src_full) == INVALID_FILE_ATTRIBUTES) {
+    if (rk_get_attr(src_full) == INVALID_FILE_ATTRIBUTES) {
         fprintf(stderr, "rkarc: cannot open '%s'\n", src_arg);
         goto done;
     }
@@ -5590,8 +5857,8 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
     if (kind == 0 || kind == 1) {
         for (i = argi + 1; i < argc; ++i) {
             const char *src = argv[i];
-            WIN32_FIND_DATAA fd;
-            HANDLE hf = FindFirstFileA(src, &fd);
+            RkFindData fd;
+            HANDLE hf = rk_find_first(src, &fd);
             char *member = 0;
             char path[4096];
             if (hf == INVALID_HANDLE_VALUE) {
@@ -5614,21 +5881,21 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
                 free(member);
                 goto done_after_extract;
             }
-            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            if (rk_get_attr(path) != INVALID_FILE_ATTRIBUTES) {
                 if (kind == 0) {
                     fprintf(stderr, "rkarc: member '%s' already exists\n", member);
                     free(member);
                     goto done_after_extract;
                 }
                 rk_clear_readonly_attr(path);
-                if (!DeleteFileA(path)) {
+                if (!rk_delete_file(path)) {
                     fprintf(stderr, "rkarc: cannot replace '%s'\n", member);
                     free(member);
                     goto done_after_extract;
                 }
             }
             rk_ensure_parent_dirs(path);
-            if (!CopyFileA(src, path, FALSE)) {
+            if (!rk_copy_file(src, path, FALSE)) {
                 fprintf(stderr, "rkarc: cannot copy '%s'\n", src);
                 free(member);
                 goto done_after_extract;
@@ -5648,13 +5915,13 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
                 free(member);
                 goto done_after_extract;
             }
-            if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            if (rk_get_attr(path) == INVALID_FILE_ATTRIBUTES) {
                 fprintf(stderr, "rkarc: member '%s' not found\n", argv[i]);
                 free(member);
                 goto done_after_extract;
             }
             rk_clear_readonly_attr(path);
-            if (!DeleteFileA(path)) {
+            if (!rk_delete_file(path)) {
                 fprintf(stderr, "rkarc: cannot delete '%s'\n", argv[i]);
                 free(member);
                 goto done_after_extract;
@@ -5677,18 +5944,18 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
             free(oldm); free(newm);
             goto done_after_extract;
         }
-        if (GetFileAttributesA(oldp) == INVALID_FILE_ATTRIBUTES) {
+        if (rk_get_attr(oldp) == INVALID_FILE_ATTRIBUTES) {
             fprintf(stderr, "rkarc: member '%s' not found\n", argv[argi + 1]);
             free(oldm); free(newm);
             goto done_after_extract;
         }
-        if (GetFileAttributesA(newp) != INVALID_FILE_ATTRIBUTES) {
+        if (rk_get_attr(newp) != INVALID_FILE_ATTRIBUTES) {
             fprintf(stderr, "rkarc: member '%s' already exists\n", argv[argi + 2]);
             free(oldm); free(newm);
             goto done_after_extract;
         }
         rk_ensure_parent_dirs(newp);
-        if (!MoveFileA(oldp, newp)) {
+        if (!rk_move_file(oldp, newp)) {
             fprintf(stderr, "rkarc: cannot rename member\n");
             free(oldm); free(newm);
             goto done_after_extract;
@@ -5720,12 +5987,12 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
         fprintf(stderr, "rkarc: cannot create temporary archive name\n");
         goto done_after_extract;
     }
-    if (GetCurrentDirectoryA((DWORD)sizeof(oldcwd), oldcwd) == 0u) {
+    if (rk_get_cwd((DWORD)sizeof(oldcwd), oldcwd) == 0u) {
         fprintf(stderr, "rkarc: cannot get current directory\n");
         goto done_after_extract;
     }
     have_cwd = 1;
-    if (!SetCurrentDirectoryA(stage)) {
+    if (!rk_set_cwd(stage)) {
         fprintf(stderr, "rkarc: cannot enter staging directory\n");
         goto done_after_extract;
     }
@@ -5745,7 +6012,7 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
         g_sfx_template_has_config = 0;
     }
     g_rk_quiet = 0;
-    SetCurrentDirectoryA(oldcwd);
+    rk_set_cwd(oldcwd);
     have_cwd = 0;
     if (rc != 0) { rc = 1; goto done_after_extract; }
     if (src_is_sfx) {
@@ -5766,7 +6033,7 @@ static int cmd_modify(int kind, int argc, char **argv, int argi,
 
 done_after_extract:
     if (tmp_arc) rk_cleanup_temp_output(tmp_arc);
-    if (have_cwd) SetCurrentDirectoryA(oldcwd);
+    if (have_cwd) rk_set_cwd(oldcwd);
     if (stage) {
         rk_remove_tree(stage);
         free(stage);
@@ -5869,7 +6136,7 @@ static void usage(void)
         "         (password files auto-detect UTF-8/UTF-16 BOMs)\n");
 }
 
-int main(int argc, char **argv)
+static int rk_main(int argc, char **argv)
 {
     const char *cmd;
     const char *val;
@@ -6110,4 +6377,62 @@ int main(int argc, char **argv)
     }
     usage();
     return 1;
+}
+
+static char **rk_wide_argv(int *out_argc)
+{
+    const WCHAR *cmd = GetCommandLineW();
+    size_t total = cmd ? wcslen(cmd) + 2u : 2u;
+    WCHAR *buf = (WCHAR*)xmalloc(total * sizeof(WCHAR));
+    char **args = 0;
+    int n = 0, cap = 0;
+    size_t i = 0;
+    while (cmd && cmd[i]) {
+        size_t blen = 0;
+        int in_quote = 0;
+        while (cmd[i] == L' ' || cmd[i] == L'\t') ++i;
+        if (!cmd[i]) break;
+        while (cmd[i]) {
+            WCHAR c = cmd[i];
+            if (!in_quote && (c == L' ' || c == L'\t')) break;
+            if (c == L'\\') {
+                size_t bs = 0, j;
+                while (cmd[i] == L'\\') { ++bs; ++i; }
+                if (cmd[i] == L'"') {
+                    for (j = 0; j < bs / 2u; ++j) buf[blen++] = L'\\';
+                    if (bs & 1u) { buf[blen++] = L'"'; ++i; }
+                    else { in_quote = !in_quote; ++i; }
+                } else {
+                    for (j = 0; j < bs; ++j) buf[blen++] = L'\\';
+                }
+            } else if (c == L'"') {
+                in_quote = !in_quote;
+                ++i;
+            } else {
+                buf[blen++] = c;
+                ++i;
+            }
+        }
+        buf[blen] = 0;
+        if (n + 2 > cap) {
+            cap = cap ? cap * 2 : 8;
+            args = (char**)xrealloc(args, sizeof(char*) * (size_t)cap);
+        }
+        args[n++] = rk_wide_to_utf8_dup(buf);
+    }
+    if (!args) args = (char**)xmalloc(sizeof(char*));
+    args[n] = 0;
+    free(buf);
+    *out_argc = n;
+    return args;
+}
+
+int main(void)
+{
+    int argc = 0, i, rc;
+    char **argv = rk_wide_argv(&argc);
+    rc = rk_main(argc, argv);
+    for (i = 0; i < argc; ++i) free(argv[i]);
+    free(argv);
+    return rc;
 }
