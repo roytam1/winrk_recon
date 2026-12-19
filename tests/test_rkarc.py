@@ -915,6 +915,58 @@ def test_text_side_channel():
         )
 
 
+def test_overlapping_custom_charset():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        text = t / "overlap.txt"
+        text.write_bytes(
+            b"Short line with text and punctuation.\r\n"
+            b"Legacy test; quick brown fox!\nABC xyz\n"
+        )
+        cases = [
+            ("2", "rolz", ["70-7f"], False),
+            ("3", "ppmd", ["70-7f,80-ff"], False),
+            ("3", "ppmz", ["70-7f,80-ff"], True),
+            ("4", "rolz", ["70-7f"], True),
+            ("2", "bitstream-lsb", ["70-7f"], True),
+        ]
+        for idx, (outer, method, ranges, side) in enumerate(cases):
+            arc = t / f"ov_{idx}.rk"
+            opts = ["create", "--legacy", "-m", method,
+                    "--legacy-text", outer]
+            for r in ranges:
+                opts += ["--legacy-charset", r]
+            if side:
+                opts += ["--side-channel"]
+            opts += [arc, text]
+            res = run(opts)
+            out = t / f"ovout_{idx}"
+            ext = run(["extract", arc, out])
+            tst = run(["test", arc])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0
+                and same_file(find_one(out, "overlap.txt"), text),
+                f"overlapping custom charset legacy outer {outer} {method}",
+            )
+
+        for side in (False, True):
+            arc = t / f"ov_modern_{side}.rk"
+            opts = ["create", "-m", "14", "--text-outer", "3",
+                    "--charset", "70-7f,80-ff"]
+            if side:
+                opts.append("--side-channel")
+            opts += [arc, text]
+            res = run(opts)
+            out = t / f"ov_modern_out_{side}"
+            ext = run(["extract", arc, out])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and same_file(find_one(out, "overlap.txt"), text),
+                f"overlapping custom charset modern side={side}",
+            )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -1111,6 +1163,7 @@ def main():
     test_legacy_create()
     test_legacy_text_wrapper()
     test_text_side_channel()
+    test_overlapping_custom_charset()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()

@@ -558,7 +558,12 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
   text-handler token bytes (`src/ppmdjdec.c`'s `winrk_text_encode_tokens`).
   Outer types select the original English/German/Russian text encoding
   tables; flag bit 3 enables custom charset/dictionary encoding.  Complex
-  side-channel formatting streams (wrapper flags bit 0) are read-only.
+  side-channel formatting streams (wrapper flags bit 0) can also be created
+  with `--side-channel` using automatically generated fragments and matching
+  container fragment records.  Custom charset ranges that overlap normal
+  text-class letters are handled by escaping affected words as literal
+  text-handler bytes when their encoded form would collide with custom
+  charset symbols.
 - Metadata sections use markers `0xA2`/`0xA4`/`0xA6` (encrypted
   `0xB2`/`0xB4`/`0xB6`) carrying the compact big-endian records above,
   compressed with raw legacy ROLZ streams.  `src/rolzlegenc.c` implements the

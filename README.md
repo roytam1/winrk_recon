@@ -216,9 +216,8 @@ rkarc extract setup.exe out
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
   Legacy WinRK 1.14 creation supports stored, ROLZ, PPMD/PPMZ and BitStream
-  LSB/MSB payloads, including outer types `2`/`3`/`4` raw-text wrappers with
-  fragment descriptor bytes and custom charset metadata.  Side-channel
-  formatting-stream creation (wrapper flags bit 0 complex branch) is not
-  implemented.  The legacy ROLZ data encoder emits literal, hash-match,
+  LSB/MSB payloads, including outer types `2`/`3`/`4` raw-text wrappers and
+  side-channel formatting wrappers with fragment descriptor bytes and custom
+  charset metadata.  The legacy ROLZ data encoder emits literal, hash-match,
   rep-match and short-rep tokens.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

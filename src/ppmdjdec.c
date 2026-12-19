@@ -3248,12 +3248,36 @@ static int enc_txt_emit(EncTxt *t, Ppm *st, PpmEnc *e, u8 sym)
     return 0;
 }
 
+static int enc_txt_word_collision(const EncTxt *t)
+{
+    u32 i;
+    if (!(t->flags & 8u) || t->custom_count == 0u) return 0;
+    for (i = 0; i < t->word_count; ++i) {
+        u8 b = t->buf[i];
+        if (t->cls[b] == 2u) return 1;
+        if (t->type[b] != 0u && t->cls[t->map[b]] == 2u) return 1;
+    }
+    return 0;
+}
+
 static int enc_txt_flush_word(EncTxt *t, Ppm *st, PpmEnc *e, u8 a3)
 {
     u32 v3 = t->word_count;
     u32 v56 = 0, v54 = 0, i;
     u8 ch;
     DictEntry *de;
+
+    /* A custom charset range can overlap normal text-class letters.  In
+     * that case the word encoder must not rely on case mapping or literal
+     * word symbols that the decoder would reinterpret as custom charset
+     * escapes/classes; emit this word as literal escaped bytes instead. */
+    if (enc_txt_word_collision(t)) {
+        for (i = 0; i < v3; ++i) {
+            if (!enc_txt_emit(t, st, e, 17u)) return 0;
+            if (!enc_txt_emit(t, st, e, t->buf[i])) return 0;
+        }
+        goto word_done;
+    }
 
     for (i = 0; i < v3; ++i) {
         u8 ty = t->type[t->buf[i]];
@@ -3355,6 +3379,7 @@ LABEL34:
         }
     }
 
+word_done:
     ch = t->buf[t->word_count - 1u];
     if (ch != 32u && ch != 10u) t->last = ch;
     if ((t->flags & 2u) && txt_isspace_punct((int)a3)) {
