@@ -380,8 +380,12 @@ def test_legacy_create():
         bad_method = run(["create", "--legacy", "-m", "11", t / "bad.rk", text])
         check(bad_method.returncode != 0, "reject legacy create with modern method")
 
-        # Legacy compressed payload methods: ROLZ and BitStream LSB/MSB.
-        for method, codec_flags in (("rolz", 4), ("bitstream-lsb", 0x40),
+        # Legacy compressed payload methods: ROLZ, PPMD/PPMZ and
+        # BitStream LSB/MSB.
+        for method, codec_flags in (("rolz", 4), ("ppmd", 8), ("ppmz", 8),
+                                    ("legacy-ppmd", 8), ("legacy-ppmz", 8),
+                                    ("1", 8),
+                                    ("bitstream-lsb", 0x40),
                                     ("bitstream-msb", 0x40)):
             marc = t / f"legacy_{method}.rk"
             res = run(["create", "--legacy", "-m", method, marc,
@@ -401,6 +405,21 @@ def test_legacy_create():
                 f"legacy compressed method {method}",
             )
 
+        # Known-answer check against the original WinRK 1.14 generic PPMD
+        # stream (the 5-byte prefix of rand.bin).  This also guards the
+        # distinct model flags used for generic streams vs text wrappers.
+        prefix = t / "ppmd_prefix.bin"
+        prefix.write_bytes(bytes.fromhex("1a892cd088"))
+        karc = t / "legacy_ppmd_known.rk"
+        res = run(["create", "--legacy", "-m", "ppmd", karc, prefix])
+        kdata = karc.read_bytes()
+        check(
+            res.returncode == 0
+            and bytes.fromhex("0100010000000206001000") in kdata
+            and bytes.fromhex("0d7e1ca480c6ea7200") in kdata,
+            "legacy PPMD stream matches WinRK 1.14",
+        )
+
         # Legacy compressed method with encryption and multi-volume split.
         emarc = t / "legacy_rolz_enc_multi.rk"
         res = run(
@@ -417,6 +436,23 @@ def test_legacy_create():
             and same_file(find_one(emout, "beta.bin"), binary),
             "legacy encrypted multi-volume ROLZ",
         )
+
+        for method in ("ppmd", "ppmz"):
+            emarc = t / f"legacy_{method}_enc_multi.rk"
+            res = run(
+                ["create", "--legacy", "-m", method, "-v", "600",
+                 "-e", "square", "-p", "testpass", emarc, text, binary]
+            )
+            emout = t / f"out_legacy_{method}_enc_multi"
+            ext = run(["extract", "-p", "testpass", emarc, emout])
+            check(
+                res.returncode == 0
+                and (t / f"legacy_{method}_enc_multi.k00").exists()
+                and ext.returncode == 0
+                and same_file(find_one(emout, "alpha.txt"), text)
+                and same_file(find_one(emout, "beta.bin"), binary),
+                f"legacy encrypted multi-volume {method}",
+            )
 
         # Legacy unsalted encryption with every cipher.
         for cipher in CIPHERS:
@@ -466,6 +502,22 @@ def test_legacy_create():
             and same_file(find_one(sout, "beta.bin"), binary),
             "create/extract legacy SFX",
         )
+
+        for method in ("ppmd", "ppmz"):
+            pfx = t / f"legacy_{method}_setup.exe"
+            res = run(
+                ["create-sfx", "--legacy", "-m", method, pfx, stub,
+                 text, binary, empty]
+            )
+            pout = t / f"out_{method}_sfx"
+            ext = run(["extract", pfx, pout])
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and same_file(find_one(pout, "alpha.txt"), text)
+                and same_file(find_one(pout, "beta.bin"), binary)
+                and find_one(pout, "empty.bin") is not None,
+                f"create/extract legacy {method} SFX",
+            )
 
         # Legacy multi-volume plain, encrypted and multi-volume SFX.
         multi = t / "legacy_multi.rk"

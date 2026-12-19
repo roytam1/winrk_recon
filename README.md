@@ -107,9 +107,9 @@ rkarc extract setup.exe out
   `0xA2`/`0xA4`/`0xA6` with big-endian field metadata and legacy codecs
   (ROLZ method 0, PPMD/PPMZ method 1, BitStream LSB/MSB methods 3/4), plus
   legacy unsalted encryption.  `--legacy` creation writes stored, ROLZ,
-  and BitStream LSB/MSB payloads and ROLZ-compressed metadata; legacy
-  PPMD/PPMZ payload compression remains read-only.  The legacy samples in
-  `testdata/legacy_*.rk` verify reading.
+  PPMD/PPMZ, and BitStream LSB/MSB payloads and ROLZ-compressed metadata;
+  the legacy payloads are interoperable with WinRK 1.14.  The legacy
+  samples in `testdata/legacy_*.rk` verify reading.
 * Archive encryption is supported for both formats:
   - legacy WinRK 1.14 unsalted encryption is readable and writable with
     `--legacy` (`testdata/enc_*.rk`),
@@ -154,14 +154,17 @@ rkarc extract setup.exe out
   - Fast mode 1 / ROLZ3 (method 15, including the secondary context model
     reconstructed from `rk_english.sfx`) - real match-finding encoder,
   - legacy WinRK 1.14 ROLZ (`src/rolzlegdec.c`), BitStream LSB/MSB
-    (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) decoders for
-    reading old archives, plus `src/rolzlegenc.c` for legacy metadata/data
-    and `src/bslegenc.c` for legacy BitStream LSB/MSB creation.
+    (`src/bslegdec.c`), and legacy PPMD/PPMZ (`src/ppmdlegdec.c`) codecs for
+    reading old archives, plus `src/rolzlegenc.c` for legacy metadata/data,
+    `src/bslegenc.c` for legacy BitStream LSB/MSB, and the PPMD/PPMZ encoder
+    in `src/ppmdlegdec.c` (`src/ppmdlegenc.h`) for legacy creation.
 * Creation method selector:
   `rkarc create [-m <method>] [-e <cipher> -p <password>] <archive.rk> [<file>...]`
   Methods: `store`/`0`, `pwcm`/`5`, `fpw1`..`fpw4`/`6`..`9`, `fast`/`rolz2`/`11`,
   `lz77`/`12`, `ppmd`/`ppmdj`/`14`, `rolz3`/`fast15`/`15`.  With `--legacy`,
-  use `store`/`0`, `rolz`, `bitstream-lsb`/`3`, or `bitstream-msb`/`4`.
+  use `store`/`0`, `rolz`, `ppmd`/`legacy-ppmd`/`1`,
+  `ppmz`/`legacy-ppmz`, `bitstream-lsb`/`3`, or `bitstream-msb`/`4`
+  (`-m ppmd` means legacy PPMD when combined with `--legacy`).
   The same `-m`, `-e` and `-p` options work with `create-sfx`.
 * Sample archives for the codecs are in `testdata/` and are verified by
   extracting them and comparing against `testdata/wrtest.bin`,
@@ -170,7 +173,7 @@ rkarc extract setup.exe out
   password-source options.
 * Limitations: codecs/handlers not used by the standard WinRK profiles
   (BZip2/ZIP and other legacy external handlers) are not implemented.
-  Legacy WinRK 1.14 creation supports stored, ROLZ and BitStream LSB/MSB
-  payloads; legacy PPMD/PPMZ payload compression is read-only.  The legacy
-  ROLZ data encoder emits literal tokens only (valid but not match-optimized).
+  Legacy WinRK 1.14 creation supports stored, ROLZ, PPMD/PPMZ and BitStream
+  LSB/MSB payloads.  The legacy ROLZ data encoder emits literal tokens only
+  (valid but not match-optimized).
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

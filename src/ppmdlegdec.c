@@ -31,6 +31,14 @@ struct PpmdLegDec {
     u32 small_next;
     u32 heap_total;
     Arith ad;
+
+    /* Encoder mode state (ppmdleg_enc_*). */
+    int enc;
+    int enc_want;
+    u8 *enc_out;
+    u32 enc_out_len;
+    u32 enc_out_cap;
+    int enc_out_err;
 };
 
 /* ---- little-endian arena access ---- */
@@ -284,6 +292,90 @@ static void arith_init(PpmdLegDec *s)
     for (i = 0; i < 4; ++i)
         v = (v << 8) | (u32)(u8)ad_byte(s);
     s->ad.code = v;
+}
+
+/* ---- arithmetic encoder (mirror of the decoder above) ---- */
+static void ae_put(PpmdLegDec *s, u8 b)
+{
+    if (s->enc_out_err) return;
+    if (s->enc_out_len == s->enc_out_cap) {
+        u32 nc = s->enc_out_cap ? s->enc_out_cap * 2u : 256u;
+        u8 *nb = (u8 *)realloc(s->enc_out, (size_t)nc);
+        if (!nb) { s->enc_out_err = 1; return; }
+        s->enc_out = nb;
+        s->enc_out_cap = nc;
+    }
+    s->enc_out[s->enc_out_len++] = b;
+}
+
+static void ae_norm(PpmdLegDec *s)
+{
+    for (;;) {
+        u32 lo = s->ad.low;
+        u32 rng = s->ad.range;
+        if ((lo ^ (lo + rng)) < 0x1000000u) {
+            /* need to emit a byte */
+        } else {
+            if (rng >= 0x10000u) return;
+            s->ad.range = (u32)(-(i32)lo) & 0xFFFFu;
+        }
+        ae_put(s, (u8)(s->ad.low >> 24));
+        s->ad.range <<= 8;
+        s->ad.low <<= 8;
+    }
+}
+
+static void arith_encode_split(PpmdLegDec *s, u32 a2, u32 a3, int bit)
+{
+    u32 unit = s->ad.range / (a2 + a3);
+    if (bit) {
+        s->ad.low += a2 * unit;
+        s->ad.range = a3 * unit;
+    } else {
+        s->ad.range = a2 * unit;
+    }
+    ae_norm(s);
+}
+
+static void arith_encode_thresh(PpmdLegDec *s, u32 a2, int bits, int bit)
+{
+    s->ad.range >>= bits;
+    if (bit) {
+        s->ad.low += a2 * s->ad.range;
+        s->ad.range = s->ad.range * ((1u << bits) - a2);
+    } else {
+        s->ad.range = a2 * s->ad.range;
+    }
+    ae_norm(s);
+}
+
+static void arith_encode_uniform(PpmdLegDec *s, u32 idx, u32 total)
+{
+    u32 unit;
+    if (!total || total > 0x10000u) { s->error = 1; return; }
+    unit = s->ad.range / total;
+    if (idx >= total) { s->error = 1; return; }
+    s->ad.low += idx * unit;
+    s->ad.range = unit;
+    ae_norm(s);
+}
+
+static int arith_choose_split(PpmdLegDec *s, u32 a2, u32 a3, int chosen)
+{
+    if (s->enc) {
+        arith_encode_split(s, a2, a3, chosen);
+        return chosen;
+    }
+    return arith_decode_split(s, a2, a3);
+}
+
+static int arith_choose_thresh(PpmdLegDec *s, u32 a2, int bits, int chosen)
+{
+    if (s->enc) {
+        arith_encode_thresh(s, a2, bits, chosen);
+        return chosen;
+    }
+    return (int)arith_decode_thresh(s, a2, bits);
 }
 
 /* ---- PPMHeap allocator (PPMHeap.cpp) ---- */
@@ -3689,7 +3781,10 @@ static int f_4A9E20(PpmdLegDec *s, u32 base, u32 a2)
         v5 = f_4FE4D0(s, base, a2);
         v6 = base + 4u * v5 + 1104u;
         f_4A8550(s, v6, 0xFA0u);
-        v7 = (u32)arith_decode_split(s, rd16(s, v6), rd16(s, base + 4u * v5 + 1106u));
+        v7 = (u32)arith_choose_split(s, rd16(s, v6),
+            rd16(s, base + 4u * v5 + 1106u),
+            (s->enc && rd8(s, rd32(s, base + 1080u) + rd32(s, base + 1092u))
+                       == (u8)s->enc_want) ? 1 : 0);
         v14 = (v7 != 0u);
         if (v7) {
             v8 = logtab_498EA0((u32)rd16(s, base + 4u * v5 + 1106u) + (u32)rd16(s, v6));
@@ -3784,7 +3879,8 @@ static int f_4AA040(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
            + (256u - v12) * (u32)rd16(s, base + 4u * v4 + 17490u) + 128u) >> 8;
     v14 = (v12 * (u32)rd16(s, base + 4u * v5 + 17488u)
            + (256u - v12) * (u32)rd16(s, base + 4u * v4 + 17488u) + 128u) >> 8;
-    v15 = (u32)arith_decode_split(s, v14, v13);
+    v15 = (u32)arith_choose_split(s, v14, v13,
+        (s->enc && rd8(s, rd32(s, a2) + 3u) == (u8)s->enc_want) ? 1 : 0);
     v16 = (v15 == 1u);
     {
         v17 = 0;
@@ -3863,7 +3959,8 @@ static int f_4AA040(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
     return v16;
 }
 
-static int f_4AA420(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32 a6)
+static int f_4AA420(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32 a6,
+                    int enc_bit)
 {
     u32 v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v23;
     u32 v26, v29, v30, v31, v32, v33, v35, v36;
@@ -3919,7 +4016,7 @@ static int f_4AA420(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32
     v19 = (v17 * (u32)rd16(s, base + 4u * v9 + 541778u)
         + (256u - v17) * (u32)rd16(s, base + 4u * v8 + 541778u) + 128u) >> 8;
     v20 = v18 >> 8;
-    v21 = (u32)arith_decode_split(s, v20, v19);
+    v21 = (u32)arith_choose_split(s, v20, v19, s->enc ? enc_bit : 0);
     {
         v22 = (v21 != 0u);
         v23 = 0;
@@ -4046,7 +4143,9 @@ static int f_4AA820(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32
         v18 = x + (x == 0u ? 1u : 0u);
     }
     v19 = v18 - (v18 == 4096u ? 1u : 0u);
-    v20 = (u32)arith_decode_thresh(s, v19, 12);
+    v20 = (u32)arith_choose_thresh(s, v19, 12,
+        (s->enc && rd8(s, rd32(s, rd32(s, a4) + 4u) + 2u * a2 + 1u)
+                    != (u8)s->enc_want) ? 1 : 0);
     v21 = (v20 == 0u) ? 1u : 0u;
     if (v20) {
         v24 = 4096u - v19;
@@ -4139,8 +4238,25 @@ static int f_4AAC20(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
     v17[v8] = v7;
     if (!v7)
         return 0;
-    if (rd8(s, v4 + 1u) < 0xFFu) {
-        if (f_4AA420(s, base, v16[0], v7, a2, a3, (i32)v8))
+    if (s->enc) {
+        u32 symtab;
+        int found = 0;
+        symtab = rd32(s, v4 + 4u);
+        for (v14 = 0; v14 < v8; ++v14) {
+            if (rd8(s, symtab + 2u * v16[v14] + 1u)
+                == (u8)s->enc_want) {
+                found = 1;
+                break;
+            }
+        }
+        if (rd8(s, v4 + 1u) < 0xFFu) {
+            if (f_4AA420(s, base, v16[0], v7, a2, a3, (i32)v8,
+                         found ? 0 : 1))
+                return 0;
+        }
+        v14 = 0;
+    } else if (rd8(s, v4 + 1u) < 0xFFu) {
+        if (f_4AA420(s, base, v16[0], v7, a2, a3, (i32)v8, 0))
             return 0;
     }
     if (v8 == 1u) {
@@ -4254,8 +4370,26 @@ static int f_4AADE0(PpmdLegDec *s, u32 base)
         --v9;
         v8 += v11 + v10;
     } while (v9);
-    v12 = arith_uniform(s, v8);
-    arith_uniform_update(s, v12, v8);
+    if (s->enc) {
+        u32 rank = 0;
+        u32 idx;
+        int found = 0;
+        for (idx = 0; idx < 256u; ++idx) {
+            if (rd32(s, base + 36u + 4u * idx) != v6) {
+                if (idx == (u32)s->enc_want) { found = 1; break; }
+                ++rank;
+            }
+        }
+        if (!found || rank >= v8) {
+            s->error = 1;
+            return -1;
+        }
+        v12 = rank;
+        arith_encode_uniform(s, v12, v8);
+    } else {
+        v12 = arith_uniform(s, v8);
+        arith_uniform_update(s, v12, v8);
+    }
     v13 = 0;
     j = (i32)v8;
     while (j >= 512) { j >>= 2; v13 += 4096u; }
@@ -4334,6 +4468,69 @@ int ppmdleg_decode(PpmdLegDec *d)
     return c;
 }
 
+PpmdLegDec *ppmdleg_enc_open(unsigned int model_size, int order, int flags)
+{
+    PpmdLegDec *d;
+    size_t total;
+    if (model_size == 0u || model_size > 0x70000000u) return 0;
+    if (order < 1 || order > 64) return 0;
+    total = (size_t)A_HEAP + (size_t)model_size;
+    d = (PpmdLegDec *)malloc(sizeof(PpmdLegDec));
+    if (!d) return 0;
+    memset(d, 0, sizeof(*d));
+    d->mem = (u8 *)calloc(1, total);
+    if (!d->mem) { free(d); return 0; }
+    d->mem_size = (u32)total;
+    d->small_next = A_SMALL;
+    d->heap_total = model_size;
+    d->enc = 1;
+    d->ad.low = 0;
+    d->ad.range = 0xFFFFFFFFu;
+    d->ad.code = 0;
+    if (!init_4FF490(d, A_BASE, model_size, (u32)order, (u32)flags)
+        || d->error) {
+        free(d->mem);
+        free(d->enc_out);
+        free(d);
+        return 0;
+    }
+    return d;
+}
+
+int ppmdleg_enc_put(PpmdLegDec *d, int ch)
+{
+    int c;
+    if (!d || !d->enc || d->error) return 0;
+    if (ch < 0 || ch > 255) return 0;
+    d->enc_want = ch;
+    c = f_4AADE0(d, A_BASE);
+    if (d->error || c != ch) return 0;
+    return 1;
+}
+
+unsigned char *ppmdleg_enc_finish(PpmdLegDec *d, unsigned int *outlen)
+{
+    u8 *res;
+    int i;
+    if (outlen) *outlen = 0;
+    if (!d || !d->enc || d->error || d->enc_out_err) return 0;
+    for (i = 0; i < 4; ++i) {
+        ae_put(d, (u8)(d->ad.low >> 24));
+        d->ad.low <<= 8;
+    }
+    if (d->error || d->enc_out_err) return 0;
+    res = d->enc_out;
+    if (!res) {
+        res = (u8 *)malloc(1);
+        if (!res) return 0;
+    }
+    if (outlen) *outlen = d->enc_out_len;
+    d->enc_out = 0;
+    d->enc_out_len = 0;
+    d->enc_out_cap = 0;
+    return res;
+}
+
 unsigned int ppmdleg_consumed(const PpmdLegDec *d)
 {
     return d ? d->src_pos : 0u;
@@ -4343,5 +4540,6 @@ void ppmdleg_close(PpmdLegDec *d)
 {
     if (!d) return;
     if (d->mem) free(d->mem);
+    if (d->enc_out) free(d->enc_out);
     free(d);
 }

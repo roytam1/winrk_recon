@@ -57,6 +57,7 @@ extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
 #include "bslegdec.h"
 #include "bslegenc.h"
 #include "ppmdlegdec.h"
+#include "ppmdlegenc.h"
 #include "rkcrypt.h"
 
 static RkBlockCipher g_arc_cipher;
@@ -594,6 +595,8 @@ static int write_section(FILE *out, u8 marker, const MBuf *raw,
 #define RK_METHOD_LEGACY_ROLZ   100
 #define RK_METHOD_LEGACY_BSLSB  101
 #define RK_METHOD_LEGACY_BSMSB  102
+#define RK_METHOD_LEGACY_PPMD   103
+#define RK_METHOD_LEGACY_PPMZ   104
 
 static int u64_be_width(U64 v)
 {
@@ -651,6 +654,39 @@ static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
         p[6] = 0;
         memcpy(p + 7, stream, clen);
         *outlen = clen + 7u;
+        free(stream);
+        return p;
+    }
+    if (method == RK_METHOD_LEGACY_PPMD ||
+        method == RK_METHOD_LEGACY_PPMZ) {
+        unsigned int sl = 0;
+        unsigned int variant = (method == RK_METHOD_LEGACY_PPMD) ? 6u : 7u;
+        PpmdLegDec *enc = ppmdleg_enc_open(0x02000000u, 16, (int)variant);
+        if (!enc) return 0;
+        for (clen = 0; clen < fsz; ++clen) {
+            if (!ppmdleg_enc_put(enc, raw[clen])) {
+                ppmdleg_close(enc);
+                return 0;
+            }
+        }
+        stream = ppmdleg_enc_finish(enc, &sl);
+        ppmdleg_close(enc);
+        if (!stream) return 0;
+        clen = (u32)sl;
+        p = (u8*)xmalloc((size_t)clen + 11u);
+        p[0] = 1;
+        p[1] = 0;
+        p[2] = 1;
+        p[3] = 0;
+        p[4] = 0;
+        p[5] = 0;
+        p[6] = 2;
+        p[7] = (u8)variant;
+        p[8] = 0;
+        p[9] = 16;
+        p[10] = 0;
+        memcpy(p + 11, stream, clen);
+        *outlen = clen + 11u;
         free(stream);
         return p;
     }
@@ -730,13 +766,17 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     memset(&cipher, 0, sizeof(cipher));
     if (method != 0 && method != RK_METHOD_LEGACY_ROLZ &&
         method != RK_METHOD_LEGACY_BSLSB &&
-        method != RK_METHOD_LEGACY_BSMSB) {
+        method != RK_METHOD_LEGACY_BSMSB &&
+        method != RK_METHOD_LEGACY_PPMD &&
+        method != RK_METHOD_LEGACY_PPMZ) {
         fprintf(stderr, "rkarc: unsupported legacy compression method\n");
         return 1;
     }
     if (method == RK_METHOD_LEGACY_ROLZ) cd_flags |= 4u;
     else if (method == RK_METHOD_LEGACY_BSLSB ||
              method == RK_METHOD_LEGACY_BSMSB) cd_flags |= 0x40u;
+    else if (method == RK_METHOD_LEGACY_PPMD ||
+             method == RK_METHOD_LEGACY_PPMZ) cd_flags |= 8u;
     if (enc_method) {
         if (!password) {
             fprintf(stderr, "rkarc: --encrypt requires --password\n");
@@ -1090,6 +1130,10 @@ static int parse_method(const char *s)
         !strcmp(s, "bslsb") || !strcmp(s, "3")) return RK_METHOD_LEGACY_BSLSB;
     if (!strcmp(s, "bitstream-msb") || !strcmp(s, "bitstream_msb") ||
         !strcmp(s, "bsmsb") || !strcmp(s, "4")) return RK_METHOD_LEGACY_BSMSB;
+    if (!strcmp(s, "ppmz") || !strcmp(s, "legacy-ppmz") ||
+        !strcmp(s, "legacy_ppmz")) return RK_METHOD_LEGACY_PPMZ;
+    if (!strcmp(s, "legacy-ppmd") || !strcmp(s, "legacy_ppmd") ||
+        !strcmp(s, "1")) return RK_METHOD_LEGACY_PPMD;
     if (!strcmp(s, "pwcm") || !strcmp(s, "5")) return 5;
     if (!strcmp(s, "fpw1") || !strcmp(s, "6")) return 6;
     if (!strcmp(s, "fpw2") || !strcmp(s, "7")) return 7;
@@ -1576,6 +1620,8 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         if (method == RK_METHOD_LEGACY_ROLZ) cd_flags |= 4u;
         else if (method == RK_METHOD_LEGACY_BSLSB ||
                  method == RK_METHOD_LEGACY_BSMSB) cd_flags |= 0x40u;
+        else if (method == RK_METHOD_LEGACY_PPMD ||
+                 method == RK_METHOD_LEGACY_PPMZ) cd_flags |= 8u;
     }
 
     if (enc_method) {
@@ -1931,9 +1977,12 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     u32 cd_flags = 0x100;
 
     if (legacy) {
+        if (method == 14) method = RK_METHOD_LEGACY_PPMD;
         if (method != 0 && method != RK_METHOD_LEGACY_ROLZ &&
             method != RK_METHOD_LEGACY_BSLSB &&
-            method != RK_METHOD_LEGACY_BSMSB) {
+            method != RK_METHOD_LEGACY_BSMSB &&
+            method != RK_METHOD_LEGACY_PPMD &&
+            method != RK_METHOD_LEGACY_PPMZ) {
             fprintf(stderr, "rkarc: unsupported legacy compression method\n");
             return 1;
         }
@@ -2682,8 +2731,8 @@ static int leg_decode_one_stream(const u8 *src, u32 srclen, int method,
         PpmdLegDec *d;
         u32 i;
         int ok = 1;
-        d = ppmdleg_open(src, srclen, model_size, order,
-                         variant | (is_main ? 0x10 : 0));
+        (void)is_main;
+        d = ppmdleg_open(src, srclen, model_size, order, variant);
         if (!d) return 0;
         for (i = 0; i < outlen; i++) {
             int c = ppmdleg_decode(d);
