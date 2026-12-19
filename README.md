@@ -89,10 +89,12 @@ created with:
   embedded language dictionary;
 - `--legacy-text-fragment <0x00|0x80>` (alias `--text-fragment`,
   repeatable): fragment descriptor bytes (default one `0x00`; `0x80` marks
-  the descriptor's compressed bit).
-
-Legacy text-wrapper side-channel formatting streams (`flags` bit 0 complex
-branch) remain read-only.
+  the descriptor's compressed bit);
+- `--side-channel` (aliases `--text-side-channel`, `--formatting`): emit
+  the complex formatting branch (`flags` bit 0) with automatically generated
+  compressed fragment descriptors, per-fragment side-channel formatting
+  buffers and the auxiliary EOL stream; not combinable with
+  `--legacy-text-fragment`.
 
 Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
 
@@ -100,12 +102,15 @@ Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
 - `--charset <ranges>` (alias `--legacy-charset`): custom charset ranges,
   using the matching outer-type `.rkdict` dictionary;
 - `--ppmd-memory <1..1024>`: model memory in MiB (default `20`);
-- `--ppmd-order <1..16>`: model order (default `12`).
+- `--ppmd-order <1..16>`: model order (default `12`);
+- `--side-channel` (aliases `--text-side-channel`, `--formatting`): use the
+  complex formatting branch (`flags` bit 0) and create its side-channel
+  streams and compressed per-fragment descriptors; container fragment
+  records are generated to match the wrapper fragments.
 
 If no custom charset is specified and the matching dictionary is available,
 method-14 creation automatically uses the legacy-style `0x80..0xff` custom
-charset and dictionary stream. Fragment descriptors and complex formatting
-side streams remain legacy/read-only options for method-14 creation.
+charset and dictionary stream.
 
 Examples:
 

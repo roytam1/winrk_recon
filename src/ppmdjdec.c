@@ -8,6 +8,8 @@
 #include <windows.h>
 #endif
 
+#include "textfmt.h"
+
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -3405,6 +3407,245 @@ static void wr32le(u8 **p, u32 v)
     *(*p)++ = (u8)(v >> 16); *(*p)++ = (u8)(v >> 24);
 }
 
+/* ---------------- side-channel formatting fragment planner ---------------- */
+
+typedef struct {
+    u8 *p;
+    u32 len;
+    u32 cap;
+} TfBuf;
+
+typedef struct {
+    u32 *p;
+    u32 len;
+    u32 cap;
+} TfU32Buf;
+
+static void tf_buf_init(TfBuf *b)
+{
+    b->p = 0; b->len = 0; b->cap = 0;
+}
+
+static void tf_buf_free(TfBuf *b)
+{
+    if (b->p) free(b->p);
+    b->p = 0; b->len = 0; b->cap = 0;
+}
+
+static int tf_buf_reserve(TfBuf *b, u32 add)
+{
+    u32 need, cap;
+    u8 *np;
+    if (add > 0xFFFFFFFFu - b->len) return 0;
+    need = b->len + add;
+    if (need <= b->cap) return 1;
+    cap = b->cap ? b->cap : 64u;
+    while (cap < need) {
+        if (cap > 0x7FFFFFFFu) { cap = need; break; }
+        cap *= 2u;
+    }
+    np = (u8 *)realloc(b->p, (size_t)cap);
+    if (!np) return 0;
+    b->p = np;
+    b->cap = cap;
+    return 1;
+}
+
+static int tf_buf_put(TfBuf *b, u8 v)
+{
+    if (!tf_buf_reserve(b, 1u)) return 0;
+    b->p[b->len++] = v;
+    return 1;
+}
+
+static int tf_buf_putn(TfBuf *b, const u8 *src, u32 n)
+{
+    if (!n) return 1;
+    if (!tf_buf_reserve(b, n)) return 0;
+    memcpy(b->p + b->len, src, (size_t)n);
+    b->len += n;
+    return 1;
+}
+
+static void tf_u32_init(TfU32Buf *b)
+{
+    b->p = 0; b->len = 0; b->cap = 0;
+}
+
+static void tf_u32_free(TfU32Buf *b)
+{
+    if (b->p) free(b->p);
+    b->p = 0; b->len = 0; b->cap = 0;
+}
+
+static int tf_u32_put(TfU32Buf *b, u32 v)
+{
+    u32 cap;
+    u32 *np;
+    if (b->len == 0xFFFFFFFFu) return 0;
+    if (b->len == b->cap) {
+        cap = b->cap ? b->cap : 32u;
+        if (cap > 0x3FFFFFFFu) return 0;
+        cap *= 2u;
+        np = (u32 *)realloc(b->p, (size_t)cap * sizeof(u32));
+        if (!np) return 0;
+        b->p = np;
+        b->cap = cap;
+    }
+    b->p[b->len++] = v;
+    return 1;
+}
+
+typedef struct {
+    TfBuf *text;
+    TfBuf *side_a;
+    TfBuf *descs;
+    TfU32Buf *f4;
+    TfU32Buf *f8;
+    TfU32Buf *fc;
+    TfU32Buf *f10;
+} TfPlanOut;
+
+static int tf_plan_add_fragment(TfPlanOut *o, const u8 *data, u32 len,
+                                u32 lf_count)
+{
+    u32 i;
+    if (!tf_buf_putn(o->text, data, len)) return 0;
+    /* One extra text symbol is consumed and discarded when a fragment
+     * finishes through the short raw-text path. */
+    if (!tf_buf_put(o->text, 0u)) return 0;
+    for (i = 0; i < lf_count; ++i) {
+        if (!tf_buf_put(o->side_a, (u8)'0')) return 0;
+    }
+    if (!tf_buf_put(o->descs, 0x80u)) return 0;
+    if (!tf_u32_put(o->f4, 4u)) return 0;
+    if (!tf_u32_put(o->f8, lf_count)) return 0;
+    if (!tf_u32_put(o->fc, 0u)) return 0;
+    if (!tf_u32_put(o->f10, len)) return 0;
+    return 1;
+}
+
+int winrk_text_format_plan_build(const unsigned char *in, unsigned int inlen,
+                                 WinrkTextFormatPlan *out)
+{
+    TfBuf text, side_a, descs, pending;
+    TfU32Buf f4, f8, fc, f10;
+    TfPlanOut po;
+    u32 pos = 0;
+    u32 pending_lf = 0;
+    int ok = 0;
+
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!in && inlen != 0u) return 0;
+
+    tf_buf_init(&text);
+    tf_buf_init(&side_a);
+    tf_buf_init(&descs);
+    tf_buf_init(&pending);
+    tf_u32_init(&f4);
+    tf_u32_init(&f8);
+    tf_u32_init(&fc);
+    tf_u32_init(&f10);
+    po.text = &text; po.side_a = &side_a; po.descs = &descs;
+    po.f4 = &f4; po.f8 = &f8; po.fc = &fc; po.f10 = &f10;
+
+    while (pos < inlen) {
+        u32 line_end = pos;
+        u32 line_len;
+        int has_lf;
+        u32 seg_len;
+        u32 add_len;
+
+        while (line_end < inlen && in[line_end] != 10u) ++line_end;
+        has_lf = (line_end < inlen) ? 1 : 0;
+
+        /* Long physical lines are split into raw short (path A) fragments
+         * so no fragment reaches the long-line formatting branch. */
+        while ((line_end - pos) > 56u) {
+            if (pending.len) {
+                if (!tf_plan_add_fragment(&po, pending.p, pending.len,
+                                          pending_lf))
+                    goto plan_done;
+                pending.len = 0;
+                pending_lf = 0;
+            }
+            if (!tf_plan_add_fragment(&po, in + pos, 56u, 0u))
+                goto plan_done;
+            pos += 56u;
+        }
+
+        seg_len = line_end - pos;
+        add_len = seg_len + (has_lf ? 1u : 0u);
+        if (pending.len + add_len > 240u) {
+            if (pending.len) {
+                if (!tf_plan_add_fragment(&po, pending.p, pending.len,
+                                          pending_lf))
+                    goto plan_done;
+                pending.len = 0;
+                pending_lf = 0;
+            }
+        }
+        if (seg_len) {
+            if (!tf_buf_putn(&pending, in + pos, seg_len))
+                goto plan_done;
+        }
+        if (has_lf) {
+            if (!tf_buf_put(&pending, 10u)) goto plan_done;
+            ++pending_lf;
+            pos = line_end + 1u;
+        } else {
+            pos = line_end;
+        }
+    }
+
+    if (pending.len) {
+        if (!tf_plan_add_fragment(&po, pending.p, pending.len, pending_lf))
+            goto plan_done;
+        pending.len = 0;
+        pending_lf = 0;
+    }
+
+    out->descs = descs.p;
+    out->f4 = f4.p;
+    out->f8 = f8.p;
+    out->fc = fc.p;
+    out->f10 = f10.p;
+    out->main_text = text.p;
+    out->main_text_len = text.len;
+    out->side_a = side_a.p;
+    out->side_a_len = side_a.len;
+    out->frag_count = descs.len;
+    descs.p = 0;
+    f4.p = 0; f8.p = 0; fc.p = 0; f10.p = 0;
+    text.p = 0; side_a.p = 0;
+    ok = 1;
+
+plan_done:
+    tf_buf_free(&pending);
+    tf_buf_free(&text);
+    tf_buf_free(&side_a);
+    tf_buf_free(&descs);
+    tf_u32_free(&f4);
+    tf_u32_free(&f8);
+    tf_u32_free(&fc);
+    tf_u32_free(&f10);
+    return ok;
+}
+
+void winrk_text_format_plan_free(WinrkTextFormatPlan *p)
+{
+    if (!p) return;
+    if (p->descs) free(p->descs);
+    if (p->f4) free(p->f4);
+    if (p->f8) free(p->f8);
+    if (p->fc) free(p->fc);
+    if (p->f10) free(p->f10);
+    if (p->main_text) free(p->main_text);
+    if (p->side_a) free(p->side_a);
+    memset(p, 0, sizeof(*p));
+}
+
 /* Transform raw bytes into WinRK text-handler token bytes using the same
  * flags/custom-charset/dictionary setup as ppmd_text_compress, but without
  * committing to a model codec.  Used by legacy wrapper creation (methods
@@ -3451,7 +3692,7 @@ unsigned char *winrk_text_encode_tokens(const unsigned char *in,
     return e.buf;
 }
 
-unsigned char *ppmd_text_compress_ex(const unsigned char *in,
+static unsigned char *ppmd_text_compress_impl(const unsigned char *in,
                                      unsigned int inlen,
                                      unsigned int memory_mb,
                                      unsigned int order_req,
@@ -3461,12 +3702,18 @@ unsigned char *ppmd_text_compress_ex(const unsigned char *in,
                                      const unsigned char *range_meta_in,
                                      unsigned int range_meta_len_in,
                                      int range_open_end_in,
+                                     int side_channel,
+                                     unsigned int **out_chunk_sizes,
+                                     unsigned int *out_chunk_count,
                                      unsigned int *outlen)
 {
     Ppm st;
+    Ppm ast;
     PpmEnc enc;
+    PpmEnc aenc;
     EncTxt et;
     PpmDict *dict = 0;
+    WinrkTextFormatPlan plan;
     u8 custom_buf[256];
     u8 local_meta[2];
     const u8 *custom = 0;
@@ -3476,21 +3723,39 @@ unsigned char *ppmd_text_compress_ex(const unsigned char *in,
     int range_open_end = 0;
     u8 flags;
     u8 *payload = 0;
+    u8 *aux_buf = 0;
+    u32 aux_len = 0;
+    const u8 *text_data;
+    u32 text_len;
     u8 *wp;
     u32 i;
+    u32 frag_count;
     u32 cap;
     u32 meta_bytes;
     u32 stream_len;
     u32 mem_mb = memory_mb;
     int order = (int)order_req;
     u32 header16;
+    u32 *chunk_sizes = 0;
+    int plan_built = 0;
+    int st_init = 0;
+    int ast_init = 0;
+    int ok = 0;
 
+    if (out_chunk_sizes) *out_chunk_sizes = 0;
+    if (out_chunk_count) *out_chunk_count = 0;
     if (!outlen) return 0;
     *outlen = 0;
     if (!in && inlen != 0) return 0;
     if (outer < 2u || outer > 4u) return 0;
     if (mem_mb < 1u || mem_mb > 1024u) return 0;
     if (order < 1 || order > 16) return 0;
+
+    memset(&st, 0, sizeof(st));
+    memset(&ast, 0, sizeof(ast));
+    memset(&enc, 0, sizeof(enc));
+    memset(&aenc, 0, sizeof(aenc));
+    memset(&plan, 0, sizeof(plan));
 
     flags = 0x02u;
     if (custom_in_count != 0u || range_meta_len_in != 0u) {
@@ -3523,10 +3788,20 @@ unsigned char *ppmd_text_compress_ex(const unsigned char *in,
             dict = 0;
         }
     }
+    if (side_channel) flags |= 1u;
 
-    memset(&st, 0, sizeof(st));
-    memset(&enc, 0, sizeof(enc));
+    if (side_channel) {
+        if (!winrk_text_format_plan_build(in, inlen, &plan)) return 0;
+        plan_built = 1;
+        text_data = plan.main_text;
+        text_len = plan.main_text_len;
+    } else {
+        text_data = in;
+        text_len = inlen;
+    }
+
     if (!model_init(&st, mem_mb << 20, order)) return 0;
+    st_init = 1;
     w32(st.M + 7604, 0);
     w32(st.M + 7608, 0xFFFFFFFFu);
     w32(st.M + 7612, 0);
@@ -3536,65 +3811,182 @@ unsigned char *ppmd_text_compress_ex(const unsigned char *in,
     enc.range = 0xFFFFFFFFu;
 
     enc_txt_init(&et, flags, outer, custom, custom_count, dict);
-    for (i = 0; i < inlen; ++i) {
-        if (!enc_text_put(&et, &st, &enc, in[i])) goto fail_state;
+    for (i = 0; i < text_len; ++i) {
+        if (!enc_text_put(&et, &st, &enc, text_data[i])) goto fail_all;
     }
     /* WinRK's text compressors flush any trailing word with a newline and
        then terminate the PPMd stream with an EOF escape. */
-    if (!enc_text_put(&et, &st, &enc, 10u)) goto fail_state;
-    if (!enc_eof(&st, &enc)) goto fail_state;
+    if (!enc_text_put(&et, &st, &enc, 10u)) goto fail_all;
+    if (!enc_eof(&st, &enc)) goto fail_all;
     enc_flush(&enc);
     ppmd_free(&st);
-    if (enc.fail || !enc.buf) {
-        if (enc.buf) free(enc.buf);
-        return 0;
-    }
+    st_init = 0;
+    if (enc.fail || !enc.buf) goto fail_all;
     stream_len = enc.len;
+
+    if (side_channel && plan.side_a_len != 0u) {
+        if (!model_init(&ast, mem_mb << 20, order)) goto fail_all;
+        ast_init = 1;
+        w32(ast.M + 7604, 0);
+        w32(ast.M + 7608, 0xFFFFFFFFu);
+        w32(ast.M + 7612, 0);
+        model_start(&ast);
+        aenc.s = &ast;
+        aenc.low = 0;
+        aenc.range = 0xFFFFFFFFu;
+        for (i = 0; i < plan.side_a_len; ++i) {
+            if (!enc_byte(&ast, &aenc, plan.side_a[i])) goto fail_all;
+        }
+        if (!enc_eof(&ast, &aenc)) goto fail_all;
+        enc_flush(&aenc);
+        ppmd_free(&ast);
+        ast_init = 0;
+        if (aenc.fail || !aenc.buf) goto fail_all;
+        aux_buf = aenc.buf;
+        aux_len = aenc.len;
+        aenc.buf = 0;
+    }
+
     meta_bytes = 0;
     if (flags & 8u) {
         meta_bytes = range_meta_len + (range_open_end ? 0u : 1u);
         if (range_meta_len == 0u ||
             range_meta_len > 0xFFFFFFFFu - (range_open_end ? 0u : 1u)) {
-            free(enc.buf);
-            return 0;
+            goto fail_all;
         }
     }
-    if (stream_len > 0xFFFFFFFFu - 64u - meta_bytes) {
-        free(enc.buf);
-        return 0;
-    }
+    frag_count = side_channel ? (u32)plan.frag_count : 1u;
 
     header16 = (u32)((order - 1) << 10) | (mem_mb - 1u);
-    cap = stream_len + 64u + meta_bytes;
+    if (side_channel) {
+        u32 total = 10u;
+        if (meta_bytes > 0xFFFFFFFFu - total) goto fail_all;
+        total += meta_bytes;
+        if (frag_count > (0xFFFFFFFFu - total) / 21u) goto fail_all;
+        total += frag_count * 21u;
+        if (8u > 0xFFFFFFFFu - total) goto fail_all;
+        total += 8u;
+        if (aux_len > 0xFFFFFFFFu - total) goto fail_all;
+        total += aux_len;
+        if (stream_len > 0xFFFFFFFFu - total) goto fail_all;
+        total += stream_len;
+        cap = total;
+    } else {
+        if (stream_len > 0xFFFFFFFFu - 64u - meta_bytes) goto fail_all;
+        cap = stream_len + 64u + meta_bytes;
+    }
+
     payload = (u8 *)malloc((size_t)cap);
-    if (!payload) { free(enc.buf); return 0; }
+    if (!payload) goto fail_all;
     wp = payload;
     wr16le(&wp, (u16)outer);         /* outer block type: 2/3/4 text */
     wr8(&wp, 14u);                   /* inner method 14 */
     wr16le(&wp, (u16)header16);      /* memory/order packed header */
     wr8(&wp, flags);
-    wr32le(&wp, 1u);                 /* one fragment */
-    wr8(&wp, 0x00u);                 /* kind 0, uncompressed fragment flag */
-    if (flags & 8u) {
-        if (range_meta_len) {
-            memcpy(wp, range_meta, (size_t)range_meta_len);
-            wp += range_meta_len;
+    wr32le(&wp, frag_count);
+    if (side_channel) {
+        for (i = 0; i < frag_count; ++i) wr8(&wp, plan.descs[i]);
+        if (flags & 8u) {
+            if (meta_bytes) {
+                if (range_meta_len) {
+                    memcpy(wp, range_meta, (size_t)range_meta_len);
+                    wp += range_meta_len;
+                }
+                if (!range_open_end) *wp++ = 0u;
+            }
         }
-        if (!range_open_end) *wp++ = 0u;
+        for (i = 0; i < frag_count; ++i) {
+            u32 k;
+            wr32le(&wp, plan.f4[i]);
+            wr32le(&wp, plan.f8[i]);
+            wr32le(&wp, plan.fc[i]);
+            wr32le(&wp, plan.f10[i]);
+            for (k = 0; k < plan.f4[i]; ++k) *wp++ = 0u;
+        }
+        wr32le(&wp, plan.side_a_len);
+        wr32le(&wp, 0u);
+        if (aux_len) {
+            memcpy(wp, aux_buf, (size_t)aux_len);
+            wp += aux_len;
+        }
+        if (stream_len) {
+            memcpy(wp, enc.buf, (size_t)stream_len);
+            wp += stream_len;
+        }
+    } else {
+        wr8(&wp, 0x00u);             /* kind 0, uncompressed fragment flag */
+        if (flags & 8u) {
+            if (range_meta_len) {
+                memcpy(wp, range_meta, (size_t)range_meta_len);
+                wp += range_meta_len;
+            }
+            if (!range_open_end) *wp++ = 0u;
+        }
+        if ((u32)(wp - payload) + stream_len > cap) goto fail_all;
+        memcpy(wp, enc.buf, (size_t)stream_len);
+        wp += stream_len;
     }
-    if ((u32)(wp - payload) + stream_len > cap) {
-        free(payload); free(enc.buf); return 0;
-    }
-    memcpy(wp, enc.buf, stream_len);
-    wp += stream_len;
     *outlen = (unsigned int)(wp - payload);
-    free(enc.buf);
-    return payload;
+    if (side_channel && frag_count != 0u && out_chunk_sizes && out_chunk_count) {
+        chunk_sizes = (u32 *)malloc((size_t)frag_count * sizeof(u32));
+        if (!chunk_sizes) goto fail_all;
+        for (i = 0; i < frag_count; ++i)
+            chunk_sizes[i] = plan.f10[i];
+        *out_chunk_sizes = chunk_sizes;
+        *out_chunk_count = frag_count;
+        chunk_sizes = 0;
+    }
+    ok = 1;
 
-fail_state:
+fail_all:
+    if (chunk_sizes) free(chunk_sizes);
+    if (plan_built) winrk_text_format_plan_free(&plan);
+    if (st_init) ppmd_free(&st);
+    if (ast_init) ppmd_free(&ast);
     if (enc.buf) free(enc.buf);
-    ppmd_free(&st);
-    return 0;
+    if (aux_buf) free(aux_buf);
+    if (!ok && payload) free(payload);
+    if (!ok && outlen) *outlen = 0;
+    return ok ? payload : 0;
+}
+
+unsigned char *ppmd_text_compress_ex(const unsigned char *in,
+                                     unsigned int inlen,
+                                     unsigned int memory_mb,
+                                     unsigned int order_req,
+                                     unsigned int outer,
+                                     const unsigned char *custom_in,
+                                     unsigned int custom_in_count,
+                                     const unsigned char *range_meta_in,
+                                     unsigned int range_meta_len_in,
+                                     int range_open_end_in,
+                                     unsigned int *outlen)
+{
+    return ppmd_text_compress_impl(in, inlen, memory_mb, order_req, outer,
+                                   custom_in, custom_in_count,
+                                   range_meta_in, range_meta_len_in,
+                                   range_open_end_in, 0, 0, 0, outlen);
+}
+
+unsigned char *ppmd_text_compress_side_ex(const unsigned char *in,
+                                     unsigned int inlen,
+                                     unsigned int memory_mb,
+                                     unsigned int order_req,
+                                     unsigned int outer,
+                                     const unsigned char *custom_in,
+                                     unsigned int custom_in_count,
+                                     const unsigned char *range_meta_in,
+                                     unsigned int range_meta_len_in,
+                                     int range_open_end_in,
+                                     unsigned int **out_chunk_sizes,
+                                     unsigned int *out_chunk_count,
+                                     unsigned int *outlen)
+{
+    return ppmd_text_compress_impl(in, inlen, memory_mb, order_req, outer,
+                                   custom_in, custom_in_count,
+                                   range_meta_in, range_meta_len_in,
+                                   range_open_end_in, 1,
+                                   out_chunk_sizes, out_chunk_count, outlen);
 }
 
 unsigned char *ppmd_text_compress(const unsigned char *in, unsigned int inlen,

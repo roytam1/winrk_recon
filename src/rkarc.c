@@ -43,6 +43,19 @@ extern unsigned char *ppmd_text_compress_ex(const unsigned char *in,
                                             unsigned int range_meta_len,
                                             int range_open_end,
                                             unsigned int *outlen);
+extern unsigned char *ppmd_text_compress_side_ex(const unsigned char *in,
+                                            unsigned int inlen,
+                                            unsigned int memory_mb,
+                                            unsigned int order,
+                                            unsigned int outer,
+                                            const unsigned char *custom,
+                                            unsigned int custom_count,
+                                            const unsigned char *range_meta,
+                                            unsigned int range_meta_len,
+                                            int range_open_end,
+                                            unsigned int **chunk_sizes,
+                                            unsigned int *chunk_count,
+                                            unsigned int *outlen);
 extern unsigned char *winrk_text_encode_tokens(const unsigned char *in,
                                                unsigned int inlen,
                                                unsigned int outer,
@@ -77,6 +90,7 @@ extern int winrk_text_decode_raw(unsigned int outer, unsigned int flags,
 #include "ppmdlegdec.h"
 #include "ppmdlegenc.h"
 #include "rkcrypt.h"
+#include "textfmt.h"
 
 static RkBlockCipher g_arc_cipher;
 static int g_arc_encrypted = 0;
@@ -657,7 +671,26 @@ typedef struct {
     u32 ppmd_memory_mb;   /* modern method 14 profile; 0 = default 20 MiB */
     u32 ppmd_order;       /* modern method 14 profile; 0 = default 12 */
     int ppmd_model_opts;  /* --ppmd-memory/--ppmd-order were supplied */
+    int side_channel;     /* --side-channel complex formatting branch */
 } LegacyCreateOpts;
+
+typedef struct {
+    u32 count;
+    u32 *sizes;
+    u32 *crcs;
+} LegacyChunkList;
+
+static void legacy_chunk_list_free(LegacyChunkList *c)
+{
+    if (!c) return;
+    if (c->sizes) free(c->sizes);
+    if (c->crcs) free(c->crcs);
+    memset(c, 0, sizeof(*c));
+}
+
+static int build_legacy_frags_mbuf(MBuf *b, const RkFile *files, u32 n,
+                                   const LegacyChunkList *chunks,
+                                   u32 *out_total);
 
 static void legacy_opts_init(LegacyCreateOpts *o)
 {
@@ -800,8 +833,190 @@ static u8 *legacy_encode_stream(int method, const u8 *raw, u32 fsz,
     return 0;
 }
 
+static u8 *make_legacy_text_side_payload(int method, const u8 *raw, u32 fsz,
+                                         const LegacyCreateOpts *opts,
+                                         LegacyChunkList *chunks,
+                                         u32 *outlen)
+{
+    WinrkTextFormatPlan plan;
+    u8 *tokens = 0;
+    u8 *main_stream = 0;
+    u8 *side_stream = 0;
+    u8 *p = 0;
+    u32 *chunk_sizes = 0;
+    u32 *chunk_crcs = 0;
+    u32 toklen = 0, main_clen = 0, side_clen = 0;
+    u32 flags, prefix, inner, variant = 0;
+    u32 outer = (u32)opts->text_outer;
+    u32 range_len = 0;
+    u32 frag_count, i, pos, total, side_bytes = 0, off = 0;
+    int plan_built = 0;
+
+    *outlen = 0;
+    if (chunks) memset(chunks, 0, sizeof(*chunks));
+    if (outer < 2u || outer > 4u) return 0;
+    if (opts->frag_count) return 0;
+    if (method == RK_METHOD_LEGACY_ROLZ) inner = 0u;
+    else if (method == RK_METHOD_LEGACY_PPMD ||
+             method == RK_METHOD_LEGACY_PPMZ) inner = 1u;
+    else if (method == RK_METHOD_LEGACY_BSLSB) inner = 3u;
+    else if (method == RK_METHOD_LEGACY_BSMSB) inner = 4u;
+    else return 0;
+    if (inner == 1u)
+        variant = (method == RK_METHOD_LEGACY_PPMD) ? 6u : 7u;
+
+    flags = 0x03u; /* text behavior + complex side-channel branch */
+    if (opts->custom_count) flags |= 0x08u;
+    if (flags & 8u) {
+        range_len = opts->range_meta_len;
+        if (!opts->range_open_end) ++range_len;
+    }
+
+    memset(&plan, 0, sizeof(plan));
+    if (!winrk_text_format_plan_build(raw, fsz, &plan)) return 0;
+    plan_built = 1;
+    frag_count = (u32)plan.frag_count;
+
+    chunk_sizes = (u32*)xmalloc(sizeof(u32) * (frag_count ? frag_count : 1));
+    chunk_crcs = (u32*)xmalloc(sizeof(u32) * (frag_count ? frag_count : 1));
+    off = 0;
+    for (i = 0; i < frag_count; ++i) {
+        RkCrc fcrc;
+        u32 sz = plan.f10[i];
+        if (sz > fsz - off) goto fail;
+        chunk_sizes[i] = sz;
+        crc_init(&fcrc);
+        crc_update(&fcrc, raw + off, sz);
+        chunk_crcs[i] = crc_final(&fcrc);
+        off += sz;
+    }
+    if (off != fsz) goto fail;
+
+    tokens = winrk_text_encode_tokens(plan.main_text, plan.main_text_len,
+                                      outer, flags, opts->custom,
+                                      opts->custom_count, &toklen);
+    if (!tokens) goto fail;
+    main_stream = legacy_encode_stream(method, tokens, toklen, 1, &main_clen);
+    free(tokens);
+    tokens = 0;
+    if (!main_stream) goto fail;
+
+    if (plan.side_a_len) {
+        side_stream = legacy_encode_stream(method, plan.side_a,
+                                           plan.side_a_len, 0, &side_clen);
+        if (!side_stream) goto fail;
+    }
+
+    for (i = 0; i < frag_count; ++i) {
+        if (plan.f4[i] > 0xFFFFFFFFu - side_bytes) goto fail;
+        side_bytes += plan.f4[i];
+    }
+    if (inner == 0u) prefix = 7u;
+    else if (inner == 1u) prefix = 11u;
+    else prefix = 4u;
+
+    total = prefix;
+    if (5u > 0xFFFFFFFFu - total) goto fail;
+    total += 5u; /* flags + fragment count */
+    if (frag_count > 0xFFFFFFFFu - total) goto fail;
+    total += frag_count;
+    if (range_len > 0xFFFFFFFFu - total) goto fail;
+    total += range_len;
+    if (frag_count > (0xFFFFFFFFu - total) / 16u) goto fail;
+    total += frag_count * 16u;
+    if (side_bytes > 0xFFFFFFFFu - total) goto fail;
+    total += side_bytes;
+    if (8u > 0xFFFFFFFFu - total) goto fail;
+    total += 8u;
+    if (side_clen > 0xFFFFFFFFu - total) goto fail;
+    total += side_clen;
+    if (main_clen > 0xFFFFFFFFu - total) goto fail;
+    total += main_clen;
+
+    p = (u8*)xmalloc((size_t)total);
+    if (!p) goto fail;
+    p[0] = (u8)outer;
+    p[1] = 0;
+    p[2] = (u8)inner;
+    if (inner == 0u) {
+        p[3] = 0; p[4] = 0; p[5] = 0x20; p[6] = 0;
+    } else if (inner == 1u) {
+        p[3] = 0; p[4] = 0; p[5] = 0; p[6] = 2;
+        p[7] = (u8)variant; p[8] = 0; p[9] = 16; p[10] = 0;
+    } else {
+        p[3] = 20;
+    }
+    pos = prefix;
+    p[pos++] = (u8)flags;
+    p[pos++] = (u8)(frag_count & 0xFFu);
+    p[pos++] = (u8)((frag_count >> 8) & 0xFFu);
+    p[pos++] = (u8)((frag_count >> 16) & 0xFFu);
+    p[pos++] = (u8)((frag_count >> 24) & 0xFFu);
+    for (i = 0; i < frag_count; ++i) p[pos++] = plan.descs[i];
+    if (flags & 8u) {
+        if (opts->range_meta_len) {
+            memcpy(p + pos, opts->range_meta, (size_t)opts->range_meta_len);
+            pos += opts->range_meta_len;
+        }
+        if (!opts->range_open_end) p[pos++] = 0;
+    }
+    for (i = 0; i < frag_count; ++i) {
+        u32 v[4];
+        u32 k;
+        v[0] = plan.f4[i];
+        v[1] = plan.f8[i];
+        v[2] = plan.fc[i];
+        v[3] = plan.f10[i];
+        for (k = 0; k < 4u; ++k) {
+            p[pos++] = (u8)(v[k] & 0xFFu);
+            p[pos++] = (u8)((v[k] >> 8) & 0xFFu);
+            p[pos++] = (u8)((v[k] >> 16) & 0xFFu);
+            p[pos++] = (u8)((v[k] >> 24) & 0xFFu);
+        }
+        for (k = 0; k < plan.f4[i]; ++k) p[pos++] = 0u;
+    }
+    p[pos++] = (u8)(plan.side_a_len & 0xFFu);
+    p[pos++] = (u8)((plan.side_a_len >> 8) & 0xFFu);
+    p[pos++] = (u8)((plan.side_a_len >> 16) & 0xFFu);
+    p[pos++] = (u8)((plan.side_a_len >> 24) & 0xFFu);
+    p[pos++] = 0; p[pos++] = 0; p[pos++] = 0; p[pos++] = 0;
+    if (side_clen) {
+        memcpy(p + pos, side_stream, (size_t)side_clen);
+        pos += side_clen;
+    }
+    if (main_clen) {
+        memcpy(p + pos, main_stream, (size_t)main_clen);
+        pos += main_clen;
+    }
+    *outlen = pos;
+    if (chunks) {
+        chunks->count = frag_count;
+        chunks->sizes = chunk_sizes;
+        chunks->crcs = chunk_crcs;
+        chunk_sizes = 0;
+        chunk_crcs = 0;
+    }
+    if (chunk_sizes) free(chunk_sizes);
+    if (chunk_crcs) free(chunk_crcs);
+    free(side_stream);
+    free(main_stream);
+    winrk_text_format_plan_free(&plan);
+    return p;
+
+fail:
+    if (plan_built) winrk_text_format_plan_free(&plan);
+    if (tokens) free(tokens);
+    if (main_stream) free(main_stream);
+    if (side_stream) free(side_stream);
+    if (chunk_sizes) free(chunk_sizes);
+    if (chunk_crcs) free(chunk_crcs);
+    if (p) free(p);
+    return 0;
+}
+
 static u8 *make_legacy_text_payload(int method, const u8 *raw, u32 fsz,
-                                    const LegacyCreateOpts *opts, u32 *outlen)
+                                    const LegacyCreateOpts *opts,
+                                    LegacyChunkList *chunks, u32 *outlen)
 {
     u8 *tokens = 0;
     u8 *stream = 0;
@@ -814,6 +1029,10 @@ static u8 *make_legacy_text_payload(int method, const u8 *raw, u32 fsz,
     unsigned int variant = 0;
 
     *outlen = 0;
+    if (chunks) memset(chunks, 0, sizeof(*chunks));
+    if (opts->side_channel)
+        return make_legacy_text_side_payload(method, raw, fsz, opts, chunks,
+                                             outlen);
     if (outer < 2u || outer > 4u) return 0;
     if (method == RK_METHOD_LEGACY_ROLZ) inner = 0u;
     else if (method == RK_METHOD_LEGACY_PPMD ||
@@ -884,14 +1103,16 @@ static u8 *make_legacy_text_payload(int method, const u8 *raw, u32 fsz,
 }
 
 static u8 *make_legacy_block_payload(int method, const u8 *raw, u32 fsz,
-                                     const LegacyCreateOpts *opts, u32 *outlen)
+                                     const LegacyCreateOpts *opts,
+                                     LegacyChunkList *chunks, u32 *outlen)
 {
     u8 *p;
     u8 *stream;
     u32 clen = 0;
     *outlen = 0;
+    if (chunks) memset(chunks, 0, sizeof(*chunks));
     if (opts && opts->text_outer)
-        return make_legacy_text_payload(method, raw, fsz, opts, outlen);
+        return make_legacy_text_payload(method, raw, fsz, opts, chunks, outlen);
     if (method == 0 || fsz == 0u) {
         p = (u8*)xmalloc((size_t)fsz + 2u);
         p[0] = 0;
@@ -1005,6 +1226,8 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     u8 verifier[20];
     u32 body_len = 68;
     u32 cd_flags = 0;
+    LegacyChunkList *chunk_lists = 0;
+    u32 total_frags = 0;
 
     memset(&cipher, 0, sizeof(cipher));
     if (method != 0 && method != RK_METHOD_LEGACY_ROLZ &&
@@ -1046,8 +1269,12 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
     blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
+    chunk_lists = (LegacyChunkList*)xmalloc(sizeof(LegacyChunkList) *
+                                            (nfiles ? nfiles : 1));
     memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
     memset(blockoff, 0, sizeof(U64) * (nfiles ? nfiles : 1));
+    memset(chunk_lists, 0, sizeof(LegacyChunkList) *
+           (nfiles ? nfiles : 1));
     mb_init(&bblk);
     mb_init(&bfrag);
     mb_init(&bfile);
@@ -1177,7 +1404,8 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
 
-        payload = make_legacy_block_payload(method, raw, fsz, opts, &plen);
+        payload = make_legacy_block_payload(method, raw, fsz, opts,
+                                            &chunk_lists[i], &plen);
         free(raw);
         if (!payload) {
             fclose(out);
@@ -1233,30 +1461,10 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
         mb_putc(&bblk, 0);
         mb_put_be(&bblk, blockoff[i], noff);
     }
-    for (i = 0; i < (u32)nfiles; i++) {
-        U64 idx, sz;
-        int n0, n16, n24, n4;
-        u32 h1, h2;
-        idx.lo = i; idx.hi = 0;
-        sz = files[i].size;
-        n0 = u64_be_width(idx);
-        n16 = u64_be_width(sz);
-        n24 = n16;
-        n4 = u64_be_width(idx);
-        if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4) { fclose(out); goto done; }
-        h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
-        h2 = (u32)(n4 - 1); /* start offset is 0 -> one byte */
-        mb_putc(&bfrag, (int)h1);
-        mb_put_be(&bfrag, idx, n0);
-        mb_put_be(&bfrag, sz, n16);
-        mb_put_be(&bfrag, sz, n24);
-        mb_putc(&bfrag, (int)h2);
-        mb_put_be(&bfrag, idx, n4);
-        mb_putc(&bfrag, 0);
-        mb_putc(&bfrag, (int)((files[i].crc >> 24) & 0xFFu));
-        mb_putc(&bfrag, (int)((files[i].crc >> 16) & 0xFFu));
-        mb_putc(&bfrag, (int)((files[i].crc >> 8) & 0xFFu));
-        mb_putc(&bfrag, (int)(files[i].crc & 0xFFu));
+    if (!build_legacy_frags_mbuf(&bfrag, files, (u32)nfiles,
+                                 chunk_lists, &total_frags)) {
+        fclose(out);
+        goto done;
     }
     for (i = 0; i < (u32)nfiles; i++) {
         int nsz = u64_be_width(files[i].size);
@@ -1300,7 +1508,7 @@ static int cmd_create_legacy(const char *arcname, const char *sfx_template,
     fput32le(out, (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_files);
-    fput32le(out, (u32)nfiles);
+    fput32le(out, total_frags ? total_frags : (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_frags);
     fput32le(out, (u32)nfiles);
@@ -1359,6 +1567,10 @@ done:
         for (argi = 0; argi < nfiles; argi++) free(files[argi].name);
         free(files);
     }
+    if (chunk_lists) {
+        for (i = 0; i < (u32)nfiles; i++) legacy_chunk_list_free(&chunk_lists[i]);
+        free(chunk_lists);
+    }
     free(blockoff);
     if (ok) printf("Created legacy archive '%s' with %d file(s).\n", arcname, nfiles);
     return ok ? 0 : 1;
@@ -1414,7 +1626,7 @@ static int parse_volume_size(const char *s, u32 *out)
 
 static u8 *modern_ppmd_text_payload(const u8 *raw, u32 fsz,
                                     const LegacyCreateOpts *opts,
-                                    u32 *outlen)
+                                    LegacyChunkList *chunks, u32 *outlen)
 {
     u32 memory_mb = 20u;
     u32 order = 12u;
@@ -1424,6 +1636,11 @@ static u8 *modern_ppmd_text_payload(const u8 *raw, u32 fsz,
     const u8 *meta = 0;
     u32 meta_len = 0;
     int open_end = 1;
+    u8 *payload;
+    u32 *sizes = 0;
+    u32 chunk_count = 0;
+
+    if (chunks) memset(chunks, 0, sizeof(*chunks));
     if (opts) {
         if (opts->ppmd_memory_mb) memory_mb = opts->ppmd_memory_mb;
         if (opts->ppmd_order) order = opts->ppmd_order;
@@ -1436,16 +1653,61 @@ static u8 *modern_ppmd_text_payload(const u8 *raw, u32 fsz,
             open_end = opts->range_open_end;
         }
     }
+    if (opts && opts->side_channel) {
+        payload = ppmd_text_compress_side_ex(raw, fsz, memory_mb, order, outer,
+                                             custom, custom_count, meta,
+                                             meta_len, open_end, &sizes,
+                                             &chunk_count, outlen);
+        if (!payload) {
+            if (sizes) free(sizes);
+            return 0;
+        }
+        if (chunks && chunk_count) {
+            u32 *crcs = (u32*)xmalloc(sizeof(u32) * chunk_count);
+            u32 i, off = 0;
+            for (i = 0; i < chunk_count; ++i) {
+                RkCrc crc;
+                u32 sz = sizes[i];
+                if (sz > fsz - off) {
+                    free(crcs);
+                    free(sizes);
+                    free(payload);
+                    *outlen = 0;
+                    return 0;
+                }
+                crc_init(&crc);
+                crc_update(&crc, raw + off, sz);
+                crcs[i] = crc_final(&crc);
+                off += sz;
+            }
+            if (off != fsz) {
+                free(crcs);
+                free(sizes);
+                free(payload);
+                *outlen = 0;
+                return 0;
+            }
+            chunks->count = chunk_count;
+            chunks->sizes = sizes;
+            chunks->crcs = crcs;
+            sizes = 0;
+        } else if (sizes) {
+            free(sizes);
+        }
+        return payload;
+    }
     return ppmd_text_compress_ex(raw, fsz, memory_mb, order, outer,
                                  custom, custom_count, meta, meta_len,
                                  open_end, outlen);
 }
 
 static u8 *make_block_payload(int method, const u8 *raw, u32 fsz,
-                              const LegacyCreateOpts *opts, u32 *outlen)
+                              const LegacyCreateOpts *opts,
+                              LegacyChunkList *chunks, u32 *outlen)
 {
     u8 *p;
     *outlen = 0;
+    if (chunks) memset(chunks, 0, sizeof(*chunks));
     if (method == 0) {
         p = (u8*)xmalloc((size_t)fsz + 2u);
         p[0] = 0; p[1] = 0;
@@ -1456,7 +1718,8 @@ static u8 *make_block_payload(int method, const u8 *raw, u32 fsz,
     if (method == 5) return pwcm_compress(raw, fsz, outlen);
     if (method >= 6 && method <= 9) return fpw_compress(method, raw, fsz, outlen);
     if (method == 11 || method == 12 || method == 15) return fast_compress(method, raw, fsz, outlen);
-    if (method == 14) return modern_ppmd_text_payload(raw, fsz, opts, outlen);
+    if (method == 14) return modern_ppmd_text_payload(raw, fsz, opts, chunks,
+                                                      outlen);
     return 0;
 }
 
@@ -1802,35 +2065,136 @@ static int build_legacy_blocks_mbuf(MBuf *b, const u32 *blockvol,
     return 1;
 }
 
-static int build_legacy_frags_mbuf(MBuf *b, const RkFile *files, u32 n)
+static int build_legacy_frags_mbuf(MBuf *b, const RkFile *files, u32 n,
+                                   const LegacyChunkList *chunks,
+                                   u32 *out_total)
 {
     u32 i;
+    U64 total;
+    U64 one;
+    total.lo = 0; total.hi = 0;
+    one.lo = 1; one.hi = 0;
     for (i = 0; i < n; i++) {
-        U64 idx, sz;
-        int n0, n16, n24, n4;
-        u32 h1, h2;
+        U64 idx, start;
+        u32 count, c;
+        count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
         idx.lo = i;
         idx.hi = 0;
-        sz = files[i].size;
-        n0 = u64_be_width(idx);
-        n16 = u64_be_width(sz);
-        n24 = n16;
-        n4 = u64_be_width(idx);
-        if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4) return 0;
-        h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
-        h2 = (u32)(n4 - 1);
-        mb_putc(b, (int)h1);
-        mb_put_be(b, idx, n0);
-        mb_put_be(b, sz, n16);
-        mb_put_be(b, sz, n24);
-        mb_putc(b, (int)h2);
-        mb_put_be(b, idx, n4);
-        mb_putc(b, 0);
-        mb_putc(b, (int)((files[i].crc >> 24) & 0xFFu));
-        mb_putc(b, (int)((files[i].crc >> 16) & 0xFFu));
-        mb_putc(b, (int)((files[i].crc >> 8) & 0xFFu));
-        mb_putc(b, (int)(files[i].crc & 0xFFu));
+        start.lo = 0;
+        start.hi = 0;
+        for (c = 0; c < count; ++c) {
+            U64 sz, fsz;
+            int n0, n16, n24, n4, n8;
+            u32 h1, h2, crc;
+            if (chunks && chunks[i].count) {
+                sz.lo = chunks[i].sizes[c];
+                sz.hi = 0;
+                crc = chunks[i].crcs[c];
+            } else {
+                sz = files[i].size;
+                crc = files[i].crc;
+            }
+            fsz = sz;
+            n0 = u64_be_width(idx);
+            n16 = u64_be_width(fsz);
+            n24 = n16;
+            n4 = u64_be_width(idx);
+            n8 = u64_be_width(start);
+            if (n0 > 4 || n16 > 8 || n24 > 8 || n4 > 4 || n8 > 8) return 0;
+            h1 = (u32)((n0 - 1) | ((n16 - 1) << 2) | ((n24 - 1) << 5));
+            h2 = (u32)((n4 - 1) | ((n8 - 1) << 2));
+            mb_putc(b, (int)h1);
+            mb_put_be(b, idx, n0);
+            mb_put_be(b, fsz, n16);
+            mb_put_be(b, fsz, n24);
+            mb_putc(b, (int)h2);
+            mb_put_be(b, idx, n4);
+            mb_put_be(b, start, n8);
+            mb_putc(b, (int)((crc >> 24) & 0xFFu));
+            mb_putc(b, (int)((crc >> 16) & 0xFFu));
+            mb_putc(b, (int)((crc >> 8) & 0xFFu));
+            mb_putc(b, (int)(crc & 0xFFu));
+            start = u64_add(start, sz);
+            total = u64_add(total, one);
+        }
     }
+    if (out_total) *out_total = total.lo;
+    return 1;
+}
+
+static int build_modern_frags_mbuf(MBuf *b, const RkFile *files, u32 n,
+                                   const LegacyChunkList *chunks,
+                                   u32 *out_total)
+{
+    u32 i, c, idx, total_frags = 0, prev_block = 0;
+    int first_block = 1;
+    for (i = 0; i < n; ++i) {
+        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
+        if (count > 0xFFFFFFFFu - total_frags) return 0;
+        total_frags += count;
+    }
+    idx = 0;
+    for (i = 0; i < n; ++i) {
+        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
+        mb_var32(b, i == 0 ? 0 : 1);
+        for (c = 0; c < count; ++c) {
+            mb_var32(b, idx++);
+            if (c + 1u == count) {
+                mb_var32(b, 0);
+            } else {
+                U64 sz;
+                sz.lo = chunks[i].sizes[c];
+                sz.hi = 0;
+                mb_var64(b, sz);
+            }
+        }
+    }
+    for (i = 0; i < n; ++i) {
+        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
+        for (c = 0; c < count; ++c) {
+            u32 delta = (i == prev_block && !first_block) ? 0u :
+                        (i == 0 ? 0u : 1u);
+            mb_var32(b, delta);
+            prev_block = i;
+            first_block = 0;
+        }
+    }
+    for (i = 0; i < total_frags; i += 2u) mb_putc(b, 0);
+    for (i = 0; i < n; ++i) {
+        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
+        for (c = 0; c < count; ++c) {
+            U64 sz;
+            if (chunks && chunks[i].count) {
+                sz.lo = chunks[i].sizes[c];
+                sz.hi = 0;
+            } else {
+                sz = files[i].size;
+            }
+            mb_var64(b, sz);
+        }
+    }
+    for (i = 0; i < n; ++i) {
+        u32 count = (chunks && chunks[i].count) ? chunks[i].count : 1u;
+        for (c = 0; c < count; ++c) {
+            U64 sz;
+            u32 crc;
+            if (chunks && chunks[i].count) {
+                sz.lo = chunks[i].sizes[c];
+                sz.hi = 0;
+                crc = chunks[i].crcs[c];
+            } else {
+                sz = files[i].size;
+                crc = files[i].crc;
+            }
+            if (!u64_is_zero(sz)) {
+                mb_putc(b, (int)(crc & 0xFFu));
+                mb_putc(b, (int)((crc >> 8) & 0xFFu));
+                mb_putc(b, (int)((crc >> 16) & 0xFFu));
+                mb_putc(b, (int)((crc >> 24) & 0xFFu));
+            }
+        }
+    }
+    if (out_total) *out_total = total_frags;
     return 1;
 }
 
@@ -1882,6 +2246,8 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     u32 body_len = 68;
     u32 cd_flags = 0x100;
     U64 cd_size_pos;
+    LegacyChunkList *chunk_lists = 0;
+    u32 total_frags = 0;
 
     memset(&vw, 0, sizeof(vw));
     memset(&cipher, 0, sizeof(cipher));
@@ -1937,7 +2303,10 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     payload_lens = (u32*)xmalloc(sizeof(u32) * nfiles);
     blockvol = (u32*)xmalloc(sizeof(u32) * nfiles);
     blockoff = (U64*)xmalloc(sizeof(U64) * nfiles);
+    chunk_lists = (LegacyChunkList*)xmalloc(sizeof(LegacyChunkList) *
+                                            (nfiles ? nfiles : 1));
     memset(blockoff, 0, sizeof(U64) * nfiles);
+    memset(chunk_lists, 0, sizeof(LegacyChunkList) * (nfiles ? nfiles : 1));
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
@@ -2032,9 +2401,11 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
         crc_update(&crc, raw, fsz);
         files[i].crc = crc_final(&crc);
         if (legacy)
-            payload = make_legacy_block_payload(method, raw, fsz, opts, &plen);
+            payload = make_legacy_block_payload(method, raw, fsz, opts,
+                                                &chunk_lists[i], &plen);
         else
-            payload = make_block_payload(method, raw, fsz, opts, &plen);
+            payload = make_block_payload(method, raw, fsz, opts,
+                                         &chunk_lists[i], &plen);
         free(raw);
         if (!payload) {
             fprintf(stderr, "rkarc: compression failed for '%s' (method %d)\n",
@@ -2071,8 +2442,12 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     }
 
     if (legacy) {
+        total_frags = 0;
+        for (i = 0; i < (u32)nfiles; ++i)
+            total_frags += chunk_lists[i].count ? chunk_lists[i].count : 1u;
         if (!build_legacy_blocks_mbuf(&bblk, blockvol, blockoff, (u32)nfiles) ||
-            !build_legacy_frags_mbuf(&bfrag, files, (u32)nfiles) ||
+            !build_legacy_frags_mbuf(&bfrag, files, (u32)nfiles, chunk_lists,
+                                     &total_frags) ||
             !build_legacy_files_mbuf(&bfile, files, (u32)nfiles)) {
             fprintf(stderr, "rkarc: metadata too large\n");
             goto done;
@@ -2081,22 +2456,10 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     for (i = 0; i < (u32)nfiles; i++) mb_var32(&bblk, blockvol[i]);
     for (i = 0; i < (u32)nfiles; i++) mb_var64(&bblk, blockoff[i]);
 
-    for (i = 0; i < (u32)nfiles; i++) {
-        mb_var32(&bfrag, i == 0 ? 0 : 1);
-        mb_var32(&bfrag, i);
-        mb_var32(&bfrag, 0);
-    }
-    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfrag, i == 0 ? 0 : 1);
-    for (i = 0; i < (u32)nfiles; i += 2) mb_putc(&bfrag, 0);
-    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfrag, files[i].size);
-    for (i = 0; i < (u32)nfiles; i++) {
-        if (!u64_is_zero(files[i].size)) {
-            u32 c = files[i].crc;
-            mb_putc(&bfrag, (int)(c & 0xFF));
-            mb_putc(&bfrag, (int)((c >> 8) & 0xFF));
-            mb_putc(&bfrag, (int)((c >> 16) & 0xFF));
-            mb_putc(&bfrag, (int)((c >> 24) & 0xFF));
-        }
+    if (!build_modern_frags_mbuf(&bfrag, files, (u32)nfiles, chunk_lists,
+                                 &total_frags)) {
+        fprintf(stderr, "rkarc: metadata too large\n");
+        goto done;
     }
 
     for (i = 0; i < (u32)nfiles; i++)
@@ -2143,7 +2506,7 @@ static int cmd_create_multi(const char *arcname, const char *sfx_template,
     fput32le(vw.f, (u32)nfiles);
     fput32le(vw.f, files_vol);
     fput64le(vw.f, off_files);
-    fput32le(vw.f, (u32)nfiles);
+    fput32le(vw.f, total_frags ? total_frags : (u32)nfiles);
     fput32le(vw.f, frags_vol);
     fput64le(vw.f, off_frags);
     fput32le(vw.f, (u32)nfiles);
@@ -2213,6 +2576,10 @@ done:
     free(payload_lens);
     free(blockvol);
     free(blockoff);
+    if (chunk_lists) {
+        for (i = 0; i < (u32)nfiles; ++i) legacy_chunk_list_free(&chunk_lists[i]);
+        free(chunk_lists);
+    }
     mb_free(&bblk);
     mb_free(&bfrag);
     mb_free(&bfile);
@@ -2249,6 +2616,8 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     u8 verifier[20];
     u32 body_len = 68;
     u32 cd_flags = 0x100;
+    LegacyChunkList *chunk_lists = 0;
+    u32 total_frags = 0;
 
     if (legacy) {
         if (method == 14) method = RK_METHOD_LEGACY_PPMD;
@@ -2282,7 +2651,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             }
         } else {
             if (!opts->text_outer) {
-                fprintf(stderr, "rkarc: charset/fragment/punctuation options require --legacy-text\n");
+                fprintf(stderr, "rkarc: text wrapper options require --legacy-text\n");
                 return 1;
             }
             if (method == 0 || (method != RK_METHOD_LEGACY_ROLZ &&
@@ -2291,6 +2660,10 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
                                 method != RK_METHOD_LEGACY_PPMD &&
                                 method != RK_METHOD_LEGACY_PPMZ)) {
                 fprintf(stderr, "rkarc: --legacy-text requires a compressed legacy method\n");
+                return 1;
+            }
+            if (opts->side_channel && opts->frag_count) {
+                fprintf(stderr, "rkarc: --side-channel cannot be combined with --legacy-text-fragment\n");
                 return 1;
             }
         }
@@ -2335,7 +2708,11 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
 
     files = (RkFile*)xmalloc(sizeof(RkFile) * (nfiles ? nfiles : 1));
     blockoff = (U64*)xmalloc(sizeof(U64) * (nfiles ? nfiles : 1));
+    chunk_lists = (LegacyChunkList*)xmalloc(sizeof(LegacyChunkList) *
+                                            (nfiles ? nfiles : 1));
     memset(files, 0, sizeof(RkFile) * (nfiles ? nfiles : 1));
+    memset(chunk_lists, 0, sizeof(LegacyChunkList) *
+           (nfiles ? nfiles : 1));
 
     for (argi = 0; argi < nfiles; argi++) {
         const char *path = names[argi];
@@ -2497,7 +2874,9 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
             } else if (method == 5) payload = pwcm_compress(raw, fsz, &payload_len);
             else if (method >= 6 && method <= 9) payload = fpw_compress(method, raw, fsz, &payload_len);
             else if (method == 11 || method == 12 || method == 15) payload = fast_compress(method, raw, fsz, &payload_len);
-            else if (method == 14) payload = modern_ppmd_text_payload(raw, fsz, opts, &payload_len);
+            else if (method == 14) payload = modern_ppmd_text_payload(raw, fsz, opts,
+                                                                     &chunk_lists[i],
+                                                                     &payload_len);
             free(raw);
             if (!payload) {
                 fclose(out);
@@ -2532,24 +2911,13 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     for (i = 0; i < (u32)nfiles; i++) mb_var32(&bblk, 0);
     for (i = 0; i < (u32)nfiles; i++) mb_var64(&bblk, blockoff[i]);
 
-    /* fragments metadata (one fragment per file, one block per fragment) */
+    /* fragments metadata */
     mb_init(&bfrag);
-    for (i = 0; i < (u32)nfiles; i++) {
-        mb_var32(&bfrag, i == 0 ? 0 : 1); /* file index delta */
-        mb_var32(&bfrag, i);              /* fragment index */
-        mb_var32(&bfrag, 0);              /* last fragment size marker */
-    }
-    for (i = 0; i < (u32)nfiles; i++) mb_var32(&bfrag, i == 0 ? 0 : 1); /* block delta */
-    for (i = 0; i < (u32)nfiles; i += 2) mb_putc(&bfrag, 0);            /* flags */
-    for (i = 0; i < (u32)nfiles; i++) mb_var64(&bfrag, files[i].size);  /* field24 */
-    for (i = 0; i < (u32)nfiles; i++) {
-        if (!u64_is_zero(files[i].size)) {
-            u32 c = files[i].crc;
-            mb_putc(&bfrag, (int)(c & 0xFF));
-            mb_putc(&bfrag, (int)((c >> 8) & 0xFF));
-            mb_putc(&bfrag, (int)((c >> 16) & 0xFF));
-            mb_putc(&bfrag, (int)((c >> 24) & 0xFF));
-        }
+    if (!build_modern_frags_mbuf(&bfrag, files, (u32)nfiles, chunk_lists,
+                                 &total_frags)) {
+        fclose(out);
+        fprintf(stderr, "rkarc: metadata too large\n");
+        goto done;
     }
 
     /* files metadata: names, attrs, 4 bytes date/time, sizes */
@@ -2591,7 +2959,7 @@ static int cmd_create(const char *arcname, const char *sfx_template, int method,
     fput32le(out, (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_files);
-    fput32le(out, (u32)nfiles);
+    fput32le(out, total_frags ? total_frags : (u32)nfiles);
     fput32le(out, 0);
     fput64le(out, off_frags);
     fput32le(out, (u32)nfiles);
@@ -2649,6 +3017,10 @@ done:
     if (files) {
         for (argi = 0; argi < nfiles; argi++) free(files[argi].name);
         free(files);
+    }
+    if (chunk_lists) {
+        for (i = 0; i < (u32)nfiles; i++) legacy_chunk_list_free(&chunk_lists[i]);
+        free(chunk_lists);
     }
     free(blockoff);
     if (ok) printf("Created archive '%s' with %d file(s).\n", arcname, nfiles);
@@ -4140,6 +4512,14 @@ static int legacy_parse_option(int argc, char **argv, int *argi,
     const char *a = argv[*argi];
     const char *val = 0;
     int r;
+    if (!strcmp(a, "--side-channel") ||
+        !strcmp(a, "--text-side-channel") ||
+        !strcmp(a, "--formatting")) {
+        o->side_channel = 1;
+        o->used = 1;
+        (*argi)++;
+        return 1;
+    }
     r = opt_take_long(argc, argv, argi, "--legacy-text", &val);
     if (r == 0)
         r = opt_take_long(argc, argv, argi, "--text-outer", &val);
@@ -4289,6 +4669,8 @@ static void usage(void)
         "         --legacy-charset <ranges>  hex byte ranges, e.g. 80-ff,c0-d6\n"
         "         --charset <ranges>      alias also accepted for modern -m 14\n"
         "         --legacy-text-fragment <byte>  legacy descriptor (0x00 or 0x80, repeatable)\n");
+    fprintf(stderr,
+        "         --side-channel          complex formatting side-channel streams\n");
     fprintf(stderr,
         "         --ppmd-memory <1..1024> modern method 14 model memory in MiB (default 20)\n"
         "         --ppmd-order <1..16>    modern method 14 model order (default 12)\n");

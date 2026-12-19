@@ -103,14 +103,28 @@ indicates compressed), followed by counts/stream lengths and optional
 side-channel bytes, then two auxiliary-stream byte counts. The main PPMdJ
 stream follows the optional side streams. `rkarc` reads the full wrapper
 layout (multi-fragment, side-channel streams, custom charsets and embedded
-`.rkdict` dictionaries). Modern method-14 creation emits a single-fragment raw-text stream and
-supports selecting outer type `2`/`3`/`4`, model memory/order, and custom
+`.rkdict` dictionaries). Modern method-14 creation emits a single-fragment raw-text stream by default
+and supports selecting outer type `2`/`3`/`4`, model memory/order, and custom
 charset metadata with `--text-outer`, `--ppmd-memory`, `--ppmd-order`, and
 `--charset`; the selected outer type loads the matching embedded language
 dictionary. Legacy creation supports outer types `2`/`3`/`4` raw-text
 wrappers with descriptor bytes and custom charset metadata
 (`--legacy-text`, `--legacy-text-fragment`, `--legacy-charset`).
-Side-channel stream creation (flags bit 0) is not implemented.
+Side-channel stream creation (`--side-channel` / `--text-side-channel` /
+`--formatting`, for both legacy `--legacy-text` wrappers and modern method
+14) emits the complex formatting branch (`flags` bit 0): multiple compressed
+fragments with the 16-byte descriptor and per-fragment arithmetic side
+buffer, the two auxiliary stream sizes, the auxiliary EOL stream compressed
+with the same inner method (raw variant without the text flag) or raw PPMdJ
+for modern method 14, and the main text token stream. The generated encoding
+uses the short raw-text fragment path with side stream A carrying EOL codes;
+the per-fragment arithmetic side buffer is a 4-byte zero placeholder because
+the long-line arithmetic branch is not selected, and side stream B is empty.
+Side-channel creation also writes one container fragment record per generated
+wrapper fragment (all sharing the file's block, with cumulative fragment start
+offsets and per-fragment CRCs), so WinRK's block decompression driver invokes
+the text handler once per wrapper fragment and advances through all of them;
+both legacy 1.14 and newer WinRK containers use this fragment mapping.
 
 ### Metadata section frames
 

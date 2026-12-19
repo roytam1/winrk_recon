@@ -777,6 +777,144 @@ def test_legacy_text_wrapper():
         )
 
 
+def test_text_side_channel():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        text = t / "lines.txt"
+        text.write_bytes(
+            b"Short line\r\nSecond line\n\n"
+            + b"Long line: " + b"x" * 180 + b"\n"
+            + b"End without newline"
+        )
+        raw = t / "all.bin"
+        raw.write_bytes(bytes(range(256)) * 2)
+
+        def block_payload(arc):
+            data = arc.read_bytes()
+            if len(data) < 18:
+                return b""
+            ln = int.from_bytes(data[14:18], "little")
+            return data[18:18 + ln]
+
+        marc = t / "m_side.rk"
+        empty = t / "empty.txt"
+        empty.write_bytes(b"")
+        res = run(["create", "-m", "14", "--side-channel", marc,
+                   text, raw, empty])
+        mout = t / "mout"
+        ext = run(["extract", marc, mout])
+        tst = run(["test", marc])
+        mp = block_payload(marc)
+        mfrag = int.from_bytes(mp[6:10], "little") if len(mp) >= 10 else 0
+        check(
+            res.returncode == 0 and ext.returncode == 0 and tst.returncode == 0
+            and len(mp) >= 10 and (mp[5] & 1) == 1 and mfrag >= 4
+            and mp[10] == 0x80
+            and same_file(find_one(mout, "lines.txt"), text)
+            and same_file(find_one(mout, "all.bin"), raw)
+            and find_one(mout, "empty.txt") is not None
+            and find_one(mout, "empty.txt").read_bytes() == b"",
+            "modern method14 side-channel roundtrip",
+        )
+
+        # Modern side-channel with outer type, custom charset, model profile
+        # and multi-volume splitting.
+        mar2 = t / "m_side_opts.rk"
+        res2 = run([
+            "create", "-m", "14", "--side-channel", "--ppmd-memory", "8",
+            "--ppmd-order", "8", "--text-outer", "3", "--charset", "80-ff",
+            "-v", "700", mar2, text,
+        ])
+        mout2 = t / "mout2"
+        ext2 = run(["extract", mar2, mout2])
+        check(
+            res2.returncode == 0 and ext2.returncode == 0
+            and same_file(find_one(mout2, "lines.txt"), text),
+            "modern method14 side-channel options/multi-volume",
+        )
+
+        inner = {"rolz": 0, "ppmd": 1, "ppmz": 1,
+                 "bitstream-lsb": 3, "bitstream-msb": 4}
+        cases = [
+            ("rolz", "2", [], False),
+            ("ppmd", "3", ["80-ff"], False),
+            ("ppmz", "4", [], True),
+            ("bitstream-lsb", "2", ["80-ff"], False),
+            ("bitstream-msb", "3", [], True),
+            ("rolz", "4", ["c0-d6"], False),
+        ]
+        for idx, (method, outer, ranges, enc) in enumerate(cases):
+            arc = t / f"l_side_{idx}.rk"
+            opts = ["create", "--legacy", "-m", method, "--legacy-text", outer,
+                    "--side-channel"]
+            for r in ranges:
+                opts += ["--legacy-charset", r]
+            if enc:
+                opts += ["-e", "square", "-p", "testpass"]
+            opts += [arc, text]
+            res = run(opts)
+            out = t / f"lout_{idx}"
+            ext_opts = ["extract"]
+            if enc:
+                ext_opts += ["-p", "testpass"]
+            ext_opts += [arc, out]
+            ext = run(ext_opts)
+            tst_opts = ["test"] + (["-p", "testpass"] if enc else []) + [arc]
+            tst = run(tst_opts)
+            lp = block_payload(arc)
+            prefix = 7 if inner[method] == 0 else (
+                11 if inner[method] == 1 else 4)
+            if enc:
+                fields_ok = True
+            else:
+                lflags = lp[prefix] if len(lp) > prefix else 0
+                lfrag = (int.from_bytes(lp[prefix + 1:prefix + 5], "little")
+                         if len(lp) >= prefix + 5 else 0)
+                descs_ok = (len(lp) >= prefix + 5 + lfrag
+                            and all(b == 0x80 for b in
+                                    lp[prefix + 5:prefix + 5 + lfrag]))
+                fields_ok = (lflags & 1) == 1 and lfrag >= 1 and descs_ok
+            check(
+                res.returncode == 0 and ext.returncode == 0
+                and tst.returncode == 0 and fields_ok
+                and same_file(find_one(out, "lines.txt"), text),
+                f"legacy side-channel {method} outer {outer}",
+            )
+
+        mvsrc = t / "side_mv.bin"
+        mvsrc.write_bytes(b"multi-volume side-channel line\r\n" * 60
+                          + bytes(range(256)) * 3)
+        mvarc = t / "l_side_mv.rk"
+        res = run([
+            "create", "--legacy", "-m", "rolz", "--legacy-text", "2",
+            "--side-channel", "-v", "500", mvarc, mvsrc,
+        ])
+        mvout = t / "l_side_mv_out"
+        ext = run(["extract", mvarc, mvout])
+        tst = run(["test", mvarc])
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and tst.returncode == 0 and (t / "l_side_mv.k00").exists()
+            and same_file(find_one(mvout, "side_mv.bin"), mvsrc),
+            "legacy side-channel multi-volume",
+        )
+
+        bad = run(["create", "--legacy", "-m", "store", "--legacy-text", "2",
+                   "--side-channel", t / "bad1.rk", text])
+        bad2 = run(["create", "--legacy", "-m", "rolz", "--side-channel",
+                    t / "bad2.rk", text])
+        bad3 = run(["create", "--legacy", "-m", "rolz", "--legacy-text", "2",
+                    "--side-channel", "--legacy-text-fragment", "0x80",
+                    t / "bad3.rk", text])
+        bad4 = run(["create", "-m", "11", "--side-channel",
+                    t / "bad4.rk", text])
+        check(
+            bad.returncode != 0 and bad2.returncode != 0
+            and bad3.returncode != 0 and bad4.returncode != 0,
+            "reject invalid side-channel combinations",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -972,6 +1110,7 @@ def main():
     test_encrypted_roundtrip()
     test_legacy_create()
     test_legacy_text_wrapper()
+    test_text_side_channel()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()
