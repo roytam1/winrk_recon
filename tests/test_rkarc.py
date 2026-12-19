@@ -1078,6 +1078,189 @@ def test_overlapping_custom_charset():
             )
 
 
+def test_archive_modification():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        a = t / "a.txt"
+        a.write_bytes(b"Alpha content\n" * 40)
+        b = t / "b.bin"
+        b.write_bytes(bytes(range(256)) * 3)
+        c = t / "c.txt"
+        c.write_bytes(b"Charlie file")
+        d = t / "d.txt"
+        d.write_bytes(b"Delta replacement")
+
+        def extract_files(arc, out, extra=()):
+            if out.exists():
+                import shutil
+                shutil.rmtree(out)
+            res = run(["extract"] + list(extra) + [arc, out])
+            got = {}
+            if res.returncode == 0:
+                for p in out.rglob("*"):
+                    if p.is_file():
+                        got[str(p.relative_to(out)).replace("\\", "/")] = p.read_bytes()
+            return res, got
+
+        arc = t / "mod.rk"
+        res = run(["create", "-m", "11", arc, a, b])
+        res = run(["append", arc, c])
+        ext, got = extract_files(arc, t / "out_append")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got == {"a.txt": a.read_bytes(), "b.bin": b.read_bytes(),
+                        "c.txt": c.read_bytes()},
+            "archive append",
+        )
+
+        d.write_bytes(b"Delta replacement v2")
+        res = run(["update", arc, d])
+        ext, got = extract_files(arc, t / "out_update")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got.get("d.txt") == d.read_bytes(),
+            "archive update",
+        )
+
+        res = run(["rename", arc, "a.txt", "nested\\renamed.txt"])
+        ext, got = extract_files(arc, t / "out_rename")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and "a.txt" not in got
+            and got.get("nested/renamed.txt") == a.read_bytes(),
+            "archive rename",
+        )
+
+        res = run(["delete", arc, "b.bin"])
+        ext, got = extract_files(arc, t / "out_delete")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and sorted(got) == ["c.txt", "d.txt", "nested/renamed.txt"],
+            "archive delete",
+        )
+
+        res = run(["repack", arc])
+        ext, got = extract_files(arc, t / "out_repack")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and sorted(got) == ["c.txt", "d.txt", "nested/renamed.txt"],
+            "archive repack",
+        )
+
+        # Errors leave the archive usable.
+        bad_append = run(["append", arc, c])
+        bad_delete = run(["delete", arc, "missing.txt"])
+        bad_rename = run(["rename", arc, "missing.txt", "x.txt"])
+        bad_path = run(["delete", arc, "..\\outside"])
+        ext, got = extract_files(arc, t / "out_errors")
+        check(
+            bad_append.returncode != 0 and bad_delete.returncode != 0
+            and bad_rename.returncode != 0 and bad_path.returncode != 0
+            and ext.returncode == 0
+            and sorted(got) == ["c.txt", "d.txt", "nested/renamed.txt"],
+            "archive modification errors",
+        )
+
+        # Format conversion modern -> legacy -> modern.
+        leg = t / "legacy.rk"
+        res = run(["convert", "--format", "legacy", "-m", "rolz", arc, leg])
+        ext, got = extract_files(leg, t / "out_legacy")
+        ldata = leg.read_bytes() if leg.exists() else b""
+        lrev = 0
+        if len(ldata) > 100:
+            hl = int.from_bytes(ldata[-50:-46], "little")
+            lrev = int.from_bytes(ldata[len(ldata) - 55 - hl + 9:
+                                         len(ldata) - 55 - hl + 11], "little")
+        check(
+            res.returncode == 0 and ext.returncode == 0 and lrev == 0x0101
+            and sorted(got) == ["c.txt", "d.txt", "nested/renamed.txt"],
+            "archive convert to legacy",
+        )
+
+        mod2 = t / "modern2.rk"
+        res = run(["convert", "--format", "modern", "-m", "11", leg, mod2])
+        ext, got = extract_files(mod2, t / "out_modern2")
+        mdata = mod2.read_bytes() if mod2.exists() else b""
+        mrev = 0
+        if len(mdata) > 100:
+            hl = int.from_bytes(mdata[-50:-46], "little")
+            mrev = int.from_bytes(mdata[len(mdata) - 55 - hl + 9:
+                                          len(mdata) - 55 - hl + 11], "little")
+        check(
+            res.returncode == 0 and ext.returncode == 0 and mrev == 0x0301
+            and sorted(got) == ["c.txt", "d.txt", "nested/renamed.txt"],
+            "archive convert to modern",
+        )
+
+        # Legacy archive modification preserves legacy format/codec family.
+        legmod = t / "legmod.rk"
+        res = run(["create", "--legacy", "-m", "ppmd", legmod, a])
+        res2 = run(["append", legmod, c])
+        ext, got = extract_files(legmod, t / "out_legmod")
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0
+            and got == {"a.txt": a.read_bytes(), "c.txt": c.read_bytes()},
+            "legacy archive append",
+        )
+
+        # Encrypted archive modification keeps encryption and requires password.
+        enc = t / "enc.rk"
+        res = run(["create", "-m", "11", "-e", "square", "-p", "pw", enc, a])
+        res2 = run(["append", "-p", "pw", enc, b])
+        ext, got = extract_files(enc, t / "out_enc", ("-p", "pw"))
+        nopw = run(["append", enc, c])
+        wrong = run(["append", "-p", "wrong", enc, c])
+        ext_after, got_after = extract_files(enc, t / "out_enc2", ("-p", "pw"))
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0 and ext_after.returncode == 0
+            and got == {"a.txt": a.read_bytes(), "b.bin": b.read_bytes()}
+            and got_after == got
+            and nopw.returncode != 0 and wrong.returncode != 0,
+            "encrypted archive modification",
+        )
+
+        # Multi-volume source/destination modification and cleanup.
+        mv = t / "mv.rk"
+        big1 = t / "big1.bin"
+        big1.write_bytes(bytes((i * 37) & 0xFF for i in range(1800)))
+        big2 = t / "big2.bin"
+        big2.write_bytes(bytes((i * 91) & 0xFF for i in range(1800)))
+        res = run(["create", "-m", "0", "-v", "500", mv, big1, big2])
+        res2 = run(["append", "-v", "500", mv, c])
+        ext, got = extract_files(mv, t / "out_mv")
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and ext.returncode == 0
+            and got == {"big1.bin": big1.read_bytes(),
+                        "big2.bin": big2.read_bytes(),
+                        "c.txt": c.read_bytes()}
+            and (t / "mv.k00").exists(),
+            "multi-volume archive append",
+        )
+        res = run(["delete", mv, "big1.bin"])
+        ext, got = extract_files(mv, t / "out_mv2")
+        check(
+            res.returncode == 0 and ext.returncode == 0
+            and got == {"big2.bin": big2.read_bytes(),
+                        "c.txt": c.read_bytes()}
+            and not (t / "mv.k00").exists(),
+            "multi-volume archive delete to single volume",
+        )
+
+        # Empty archive modification.
+        emp = t / "empty_mod.rk"
+        res = run(["create", emp])
+        res2 = run(["repack", emp])
+        lres = run(["list", emp])
+        check(
+            res.returncode == 0 and res2.returncode == 0
+            and lres.returncode == 0 and lres.stdout.strip() == "",
+            "empty archive repack",
+        )
+
+
 def test_empty_archives():
     with tempfile.TemporaryDirectory() as td:
         arc = Path(td) / "empty.rk"
@@ -1276,6 +1459,7 @@ def main():
     test_text_side_channel()
     test_adaptive_side_channel()
     test_overlapping_custom_charset()
+    test_archive_modification()
     test_sfx()
     test_multivolume_sfx()
     test_empty_archives()

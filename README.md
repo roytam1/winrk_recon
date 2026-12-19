@@ -37,13 +37,44 @@ rkarc create-sfx [-m <method>] [-e <cipher> -p <password>] [-v <volume-size>] [-
 rkarc extract [-p <password>] <archive.rk|archive.exe> [destination-directory]
 rkarc list [-p <password>] <archive.rk|archive.exe>
 rkarc test [-p <password>] <archive.rk|archive.exe>
+rkarc append [opts] <archive.rk> <file>...
+rkarc update [opts] <archive.rk> <file>...
+rkarc delete [opts] <archive.rk> <member>...
+rkarc rename [opts] <archive.rk> <old-member> <new-member>
+rkarc repack|repair [opts] <archive.rk>
+rkarc convert [opts] <src.rk> <dst.rk>
 ```
 
 Aliases: `c`, `a`, `add` for create; `sfx` for create-sfx; `x`, `unpack`
 for extract; `l`/`list` for list; `t`/`test` for integrity verification
-(decompresses all fragments and checks CRCs without writing files).
+(decompresses all fragments and checks CRCs without writing files);
+`ap` for append; `upd` for update; `del`/`rm` for delete; `ren` for rename;
+`conv` for convert.
 Extraction rejects unsafe archive member paths (absolute/drive paths and
 `..` components).
+
+### Archive modification
+The modification commands re-stage all members and rebuild the archive:
+
+- `append`: add new files; fails if the member name already exists.
+- `update`: replace existing members, or add new ones.
+- `delete`: remove one or more member paths.
+- `rename`: rename one member (creates destination directories as needed).
+- `repack` / `repair`: rebuild an archive without changing its members.
+- `convert`: rebuild a source archive to a destination, using `--format legacy|modern`
+  or `--legacy` to choose the target container format.
+
+Common create options are accepted (`-m`, `-e`, `-p`/password sources, `-v`,
+`--legacy`, `--format`, wrapper/charset/side-channel options).  Without an
+explicit format option, in-place commands preserve the source container format.
+Encrypted sources preserve their cipher method and require the password;
+`-e` can select a different cipher.  Without `-m`, an existing compatible
+codec method is preserved when possible, otherwise stored (`0`) is used.
+`-v` rebuilds multi-volume output; old sibling volume files are removed when
+the replacement has fewer volumes.  These commands target regular final
+`.rk` archives (including multi-volume and encrypted archives); in-place
+modification of a self-extracting `.exe` wrapper is not performed, though it
+can be used as a `convert` source.
 
 Options may use `--method`, `--encrypt`/`--cipher`, and `--password`; attached
 forms such as `-ppassword`, `--password=password` and `-eaes256` also work.
@@ -220,5 +251,11 @@ rkarc extract setup.exe out
   LSB/MSB payloads, including outer types `2`/`3`/`4` raw-text wrappers and
   side-channel formatting wrappers with fragment descriptor bytes and custom
   charset metadata.  The legacy ROLZ data encoder emits literal, hash-match,
-  rep-match and short-rep tokens.
+  rep-match and short-rep tokens.  Archive modification commands rebuild
+  regular `.rk` archives (including encrypted and multi-volume files) through
+  a staged extraction/recreate pass and preserve source format, compatible
+  compression method, and cipher method when no overriding option is given.
+  In-place modification of SFX `.exe` wrappers, portable Unicode member-name
+  transcoding across arbitrary ANSI code pages, and higher-level compression
+  profile controls remain outside the current feature set.
 * Fragment CRCs use WinRK's CRC-32 variant (MSB-first polynomial 0x04C11DB7).

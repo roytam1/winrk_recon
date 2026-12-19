@@ -582,6 +582,17 @@ on `create` or `create-sfx`.  It writes the WinRK 1.14 container:
 - Stored and compressed fragment records write the fragment size in the
   `field24` slot and the real WinRK CRC-32; the block, fragment and file
   fields shrink to the minimum big-endian widths needed for the value.
+- `append`, `update`, `delete` and `rename` operate on regular final `.rk`
+  files by extracting all members into a temporary staging directory,
+  applying the changes, and rebuilding the archive with the existing legacy
+  or modern writer.  The source container format is preserved unless
+  `--format`/`--legacy` is supplied; a compatible source compression method
+  and the source encryption method/password are preserved automatically when
+  no overriding `-m`/`-e` option is given.  Temporary rebuilt volumes are
+  committed over the destination and stale `.kNN` siblings are removed.
+- `repack` / `repair` performs the same staged extraction/recreate pass without
+  member changes; `convert` writes to a separate destination archive (and can
+  read SFX or multi-volume sources).
 - SFX wrappers and multi-volume splitting (`.k00`, `.k01`, ..., `.rk`;
   multi-volume SFX using `<name>`, `<name>.k01`, ..., `<name>.rk`) use the
   same framing and volume rules as modern archives.  Multi-volume SFX
