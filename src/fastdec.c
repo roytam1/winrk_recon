@@ -413,7 +413,7 @@ static int predict1(FastDec *d, u32 a2)
 {
     int v2 = (int)d->f2312, v67 = v2;
     u32 v4, v5, v6, v74, v76, v81;
-    int v10, v11, v12, v13, v14, v16, v18, v20, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v39, v40=0, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50, v51, v52, v53, v54, v58, v59, v60, v61, v62, v64, v65, v66, v68, v69, v70, v71, v72, v73, v75, v77, v78, v79, v80, v82, v83;
+    int v10, v11, v12, v13, v14, v16, v18, v20, v22, v23, v24, v25, v26, v28, v29, v30, v31, v32, v33, v34, v35, v39, v40=0, v41, v44, v45, v46, v47, v48, v49, v50, v51, v52, v53, v54, v59, v60, v61, v62, v65, v66, v68, v69, v70, v71, v72, v75, v77, v78, v79, v80, v82, v83;
     if (!v2) return 128;
     v4 = a2 - d->wrap_base;
     v5 = d->buf_cap;
@@ -465,7 +465,7 @@ static int predict1(FastDec *d, u32 a2)
     else if (v34 < 140) d->f2288 = 6;
     v35 = (u32)v2;
     v65 = v83 = v72 = v71 = 128;
-    if (a2 >= v35) v65 = B(d, (long)v4 - v2);
+    if (a2 >= (u32)v35) v65 = B(d, (long)v4 - v2);
     if (v4 >= v76) v83 = B(d, (long)v4 - (int)v6);
     if (v4 >= v76 + v35) v72 = B(d, (long)v4 - v2 - (int)v6);
     if (v4 >= v76 - v35) v71 = B(d, (long)v4 + v29);
@@ -511,9 +511,9 @@ static int predict1(FastDec *d, u32 a2)
 /* sub_5864A0 */
 static int predict2(FastDec *d, u32 a1)
 {
-    int v3, v47, v38, v39, v40, v41, v42, v43, v44, v45, v46;
+    int v3, v47, v38, v40, v43, v46;
     u32 v4, v5, v6, v10, v24, v26;
-    int v8, v9, v12, v13, v15, v16, v17, v18, v19, v20, v21, v23;
+    int v8, v9, v12, v15, v16, v17, v18, v19, v21, v23;
     u16 *p1, *p2;
     v3 = predict1(d, a1);
     v47 = v3;
@@ -569,9 +569,9 @@ static int predict2(FastDec *d, u32 a1)
 /* sub_586780 */
 static int predict3(FastDec *d, u32 a2)
 {
-    int v2, v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50, v51, v52, v53, v54, v55, v56, v57, v58;
+    int v2, v40, v41, v42, v44, v45, v46, v47, v58;
     u32 v3, v4, v6, v10, v24, v39, v64, v66, v68, v70, v72, v75;
-    int v5, v8, v9, v12, v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v37, v38;
+    int v5, v8, v9, v12, v13, v15, v16, v17, v18, v22, v26, v30, v32, v33, v34, v37, v38;
     v2 = predict1(d, a2);
     v3 = d->buf_cap;
     d->pred1 = (u32)v2;
@@ -1004,7 +1004,7 @@ static int decode_residual(FastDec *d, int a1)
     static const int ce[16] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6};
     static const int cd[16] = {0,1,2,3,4,6,8,12,16,24,32,48,64,96,128,192};
     Arith *a = &d->ar;
-    int v2, v4, v12 = 0, v13, v14;
+    int v2, v4, v12 = 0, v13;
     v2 = dec_bits(d, d->tree2300 + 16 * a1, 8);
     v4 = ce[v2];
     if (v4 > 0) {
@@ -1244,7 +1244,7 @@ static u32 fast_core(FastDec *d, u32 a2)
                                     }
                                 } else {
                                     u32 v86 = (v26 + 1 == v29) ? 0 : v26 + 1;
-                                    u32 v87 = (v23l + 1 == v29) ? 0 : (u32)v23l + 1;
+                                    u32 v87 = ((u32)v23l + 1 == v29) ? 0 : (u32)v23l + 1;
                                     u32 v88 = v123 - 1;
                                     u32 v117 = 1;
                                     do {
@@ -1281,7 +1281,6 @@ static u32 fast_core(FastDec *d, u32 a2)
                         }
                     }
                     (void)v119;
-                LABEL_139:
                     if ((int)d->f2308 <= 0) {
                         u32 v106 = d->buf_cap;
                         d->pos += v24;

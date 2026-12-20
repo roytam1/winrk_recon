@@ -4088,7 +4088,7 @@ static int decompress_legacy_text(const u8 *p, u32 len, u8 *out, u32 outlen)
         memset(f8, 0, sizeof(u32) * frag_count);
         memset(fc, 0, sizeof(u32) * frag_count);
         memset(f10, 0, sizeof(u32) * frag_count);
-        memset(sides, 0, sizeof(u8*) * frag_count);
+        memset((void*)sides, 0, sizeof(u8*) * frag_count);
     }
 
     for (i = 0; i < frag_count; i++) {
@@ -4185,7 +4185,7 @@ static int decompress_legacy_text(const u8 *p, u32 len, u8 *out, u32 outlen)
 
 done:
     free(kinds); free(comp); free(f4); free(f8); free(fc); free(f10);
-    free(sides); free(side_a); free(side_b);
+    free((void*)sides); free(side_a); free(side_b);
     return ok;
 }
 

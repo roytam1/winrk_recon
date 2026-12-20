@@ -247,7 +247,7 @@ static int arith_decode_split(PpmdLegDec *s, u32 a2, u32 a3)
 
 static int arith_decode_thresh(PpmdLegDec *s, u32 a2, int bits)
 {
-    u32 rng, v4, v5, low0;
+    u32 v4, v5, low0;
     s->ad.range >>= bits;
     v4 = s->ad.range;
     v5 = a2 * v4;
@@ -860,7 +860,7 @@ static u32 f_4FD1D0(PpmdLegDec *s, u32 base, u32 a2, u32 a3, i32 a4)
 {
     u32 v4, v5, v6, v7, v8, v9, v10, v11, v12, v13;
     u32 v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24;
-    u32 v25, v26, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v40, v41;
+    u32 v25, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v40, v41;
     v4 = a3;
     v6 = base;
     v30 = base;
@@ -1395,10 +1395,10 @@ static void f_4FDA30(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
 
 static u32 f_4FDEE0(PpmdLegDec *s, u32 base)
 {
-    u32 v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16;
-    u32 v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32;
-    u32 v33, v34, v35, v36, v37, v38, v39, v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50;
-    u32 v51, v52, v54, v55, v56;
+    u32 v1, v2, v3, v4, v5, v7, v11, v12, v13;
+    u32 v18, v20, v25, v26, v27, v32;
+    u32 v35, v46, v48;
+    u32 v51, v54, v56;
     u32 result = 0;
     v1 = base;
     v2 = rd32(s, base + 1080u);
@@ -1663,9 +1663,8 @@ LABEL11:
 
 static u32 f_4FE6A0(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
 {
-    u32 v3, v4, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20;
-    u32 v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37;
-    u32 v41, v42, v43, v44, v45, byte2;
+    u32 v3, v4, v6, v9, v10, v12, v13, v17, v18;
+    u32 v41, byte2;
     static const u32 thr[12] = { 1u, 3u, 5u, 7u, 9u, 13u, 17u, 24u, 40u, 56u, 128u, 200u };
     v3 = a2;
     v4 = rd32(s, a2 + 76u);
@@ -1748,8 +1747,8 @@ LABEL31:
 
 static u32 f_4FE970(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32 a6)
 {
-    u32 v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23;
-    u32 v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v35, v36;
+    u32 v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v22, v23;
+    u32 v24, v25, v26, v27, v28, v29, v30, v31, v32, v33;
     u32 v40, v41, v42, v43, v44, v45, v47, counts[4];
     (void)a2; (void)v40; (void)v42; (void)v43; (void)v45;
     v40 = base;
@@ -1867,8 +1866,8 @@ static u32 f_4FE970(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32
 
 static u32 f_4FECF0(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32 a6)
 {
-    u32 v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21;
-    u32 v22, v23, v24, v25, v26, v27, v28, v29, v30b, v31, v32, v33, v41, v42, v43, v44, cprev;
+    u32 v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v21;
+    u32 v22, v23, v24, v25, v28, v29, v30b, v31, v32, v33, v41, v42, v43, v44, cprev;
     (void)v15; (void)v16; (void)v17;
     v6 = a4;
     v7 = rd32(s, a4 + 0u);
@@ -2100,12 +2099,11 @@ static u32 new_ctx(PpmdLegDec *s, u32 base, u32 order, u8 p40)
 
 static u32 init_4FF490(PpmdLegDec *s, u32 base, u32 model_size, u32 order, u32 flags)
 {
-    u32 v4, v5, v6, v7, v8, v9, v10, v11, v12, v14, v16, v17, v19, v21, v22, v24;
+    u32 v4, v5, v6, v7, v8, v9, v11, v12, v14, v16, v17, v19, v21, v22, v24;
     u32 v25, v27, v29, v31, v32, v34, v35, v37, v38, v40, v42, v43, v45, v46, v48;
     u32 v49, v51, v52, v54, v56, v57, v59, v60, v62, v63, v65, v66, v68, v69, v71, v73, v74;
-    u32 v77, v79, v80, v81, v83, v84, v85, v87, v88, v91, v93, v94, v96, v98, v99, v100;
-    u32 v101, v102, v104, v105, v107, v109, v111, i, j;
-    u32 v116, v117, v118, v119;
+    u32 v77, v79, v80, v81, v83, v84, v85, v87, v88, v91, v93, v94, v96, v98, v99;
+    u32 v101, v102, v104, v105, v107, v109, i, j;
     v4 = base;
     v5 = base + 8u;
     wr32(s, v5 + 8u, 0);
@@ -3058,14 +3056,14 @@ static char f_500A00(PpmdLegDec *s, u32 base)
 {
     u32 v1, v2, v3, v4, v5, v6, v12, v13, v16, v17, v20, v23, v26, v27, v28, v32, v33;
     u32 v34, v35, v36, v37, v38, v39, v40, v41, v42, v43, v44, v45, v47, v48, v49;
-    u32 v55, v56, v57, v62, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75;
-    u32 v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91;
-    u32 v92, v93, v94, v95, v96, v97, v98, v99, v100, v101, v102, v103, v104, v105, v106;
-    u32 v108, v109, v110, v111, v114, v118, v119, v120, v121, v122, v123, v125, v126, v127;
-    u32 v128, v129, v130, v131, v132, v133, v134, v135, v136, v137, v138, v139, v140, v141;
+    u32 v55, v56, v57, v62, v64, v65, v66, v67, v68, v70, v72, v73, v74;
+    u32 v76, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87, v90;
+    u32 v93, v94, v95, v96;
+    u32 v109, v110, v111, v125, v126;
+    u32 v128, v129, v130, v131, v132, v133, v134, v135, v136, v137, v138, v139, v140;
     u32 v142, v143, v144, v145, v146, v147, v148;
     u32 i, j, k, l, n, m;
-    i32 v28s, v50, v51, v52, v53, v54, v63, v107;
+    i32 v28s, v50, v51, v52, v53, v63, v107;
     (void)v1; (void)v12; (void)v13; (void)v142; (void)v129; (void)v130; (void)v134; (void)v145; (void)v147; (void)v148;
     v130 = base;
     v1 = base;
@@ -3768,7 +3766,7 @@ L277:
 
 static int f_4A9E20(PpmdLegDec *s, u32 base, u32 a2)
 {
-    u32 v3, v5, v6, v7, v8, v9, v10, v11, v12;
+    u32 v3, v5, v6, v7, v8, v10, v12;
     i32 v9s, v11s;
     u16 v13;
     int v14;
@@ -3962,7 +3960,7 @@ static int f_4AA040(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
 static int f_4AA420(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32 a6,
                     int enc_bit)
 {
-    u32 v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v23;
+    u32 v6, v7, v8, v9, v10, v12, v17, v18, v19, v20, v21, v23;
     u32 v26, v29, v30, v31, v32, v33, v35, v36;
     int v22;
     i32 i, j, k, l;
@@ -4210,7 +4208,7 @@ static int f_4AA820(PpmdLegDec *s, u32 base, u32 a2, u32 a3, u32 a4, u32 a5, i32
 
 static int f_4AAC20(PpmdLegDec *s, u32 base, u32 a2, u32 a3)
 {
-    u32 v3 = base, v4, v6, v7, v8, v10, v11, v12, v13 = 0, v14, v15;
+    u32 v3 = base, v4, v6, v7, v8, v10, v11, v13 = 0, v14, v15;
     u32 v16[256];
     u32 v17[257];
     v4 = rd32(s, a2);
@@ -4290,11 +4288,10 @@ LAB22:
 
 static int f_4AADE0(PpmdLegDec *s, u32 base)
 {
-    u32 v1, v2, v3, v5, v6, v7, v8, v9, v10, v11, v12, v13, v15, v16, v17, v18, v19, v20;
-    u32 v21, v22, v23, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39;
-    u32 v40, v41, v42, v43, v44, v45, v46, v47;
+    u32 v1, v2, v3, v5, v6, v7, v8, v9, v10, v11, v12, v13, v15, v16, v17, v18, v20;
+    u32 v21, v22, v23, v25, v26, v28, v29;
     u32 i;
-    i32 v9s, v12s, j, k;
+    i32 j, k;
     v1 = base;
     v2 = rd32(s, base + 1076u);
     wr32(s, rd32(s, base + 20u) + 16u, v2 + 1u);

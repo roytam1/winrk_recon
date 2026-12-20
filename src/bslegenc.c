@@ -460,7 +460,7 @@ static void bs_put(BsEnc *e, u8 b)
 /* Range encoder mirroring bs_decode_bit() in bslegdec.c. */
 static void bs_encode_bit(BsEnc *e, int prob, int bit)
 {
-    u32 r, unit, cut;
+    u32 unit, cut;
     if (e->err) return;
     e->range >>= BS_BITS;
     unit = e->range;
