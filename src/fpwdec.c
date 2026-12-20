@@ -721,7 +721,7 @@ static void model_a_predict2(FPWCtx *c, ModelA *m, i32 a3, Mixer *mixer, i32 a4)
     }
     {
         u8 *v6 = &v4[a3];
-        i32 v5 = (i32)v4[a3];
+        i32 v5 = (i32)v4[0];
         i32 tblv = (i32)m->table[v4[a3]];
         i32 v10 = (i32)g_inv_squash[tblv >> 3];
         if ((((v5 & 0xF) + 16) >> (4 - (a4 & 3))) == a3) {
@@ -3573,6 +3573,8 @@ static void enc_run_parser(FPWCtx *c, u32 margin)
                         dst->dcache[0] = tmp;
                     }
                     dst->slot = (i32)v159;
+                    (void)enc_mf_find(e, hist, C, v176, v45, maxlen,
+                                      (u32 *)0);
                     v141++;
                     goto label180;
                 }
@@ -3807,7 +3809,7 @@ label180:
         WV32(c, 32784, 1);
         WV32(c, 32776, 0);
         for (i = v141; i < v150; i++) {
-            u32 v138 = O32(c, 46316) + (u32)i;
+            u32 v138 = O32(c, 46312) + (u32)i;
             u32 v99 = (u32)sub_e519(c, v138);
             (void)enc_mf_find(e, hist, C, v99, v138, maxlen, (u32 *)0);
         }

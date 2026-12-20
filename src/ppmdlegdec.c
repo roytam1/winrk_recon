@@ -452,10 +452,10 @@ static int heap_coalesce(PpmdLegDec *s, u32 heap)
             if (v4) {
                 do {
                     v5 = rd32(s, v4 + 4u);
-                    v6 = rd16(s, v4 + 2u);
-                    if ((i32)v6 == v2) {
-                        v7 = v4 + 8u * (v6 + 1u);
-                        if (rd16(s, v4 + 8u * (v6 + 1u)) == 0xFFFFu) {
+                    v6 = (u32)rd16(s, v4 + 2u) + 1u;
+                    if ((i32)(v6 - 1u) == v2) {
+                        v7 = v4 + 8u * v6;
+                        if (rd16(s, v4 + 8u * v6) == 0xFFFFu) {
                             do {
                                 v8 = rd16(s, v7 + 2u);
                                 if (v8 == 0xFFFFu) break;

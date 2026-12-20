@@ -3,6 +3,16 @@
 #include <string.h>
 #include <math.h>
 #include "pwcmdec_tables.h"
+#if defined(_MSC_VER)
+#define PWCM_INLINE static __inline
+#elif defined(__GNUC__)
+#define PWCM_INLINE static __inline__ __attribute__((always_inline))
+#else
+#define PWCM_INLINE static
+#endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4018)
@@ -27,6 +37,7 @@ static short g_word7[256];
 static int   g_word9[256];
 static u8    g_byte_edb0[65536];
 static int   g_tables_ready = 0;
+static u8    g_trans2[512];
 
 static int pwcm_squash(int a1)
 {
@@ -106,6 +117,8 @@ static void pwcm_init_tables(void)
 
     /* 4125FB: state model tables at 44EDB0 */
     pwcm_init_state_table(g_state_probs, g_state_trans, g_state_dword);
+    for (i = 0; i < 512; i++)
+        g_trans2[i] = pwcm_byte970[2 * pwcm_byte970[i] + (i & 1)];
 
     /* 417898: hash-noise table byte_43EDB0 */
     ecx = 2;
@@ -134,10 +147,9 @@ typedef struct Predictor Predictor;
 typedef struct {
     int f0;             /* +0  */
     int f4;             /* +4  */
-    void *model;        /* +8  model raw pointer */
     u8 *rec;            /* +12 record pointer */
     short probs[256];   /* +16 */
-    u8 tail[512];       /* +528 (CM flag at [0]; Coder2 state trans table) */
+    u8 cmflag;          /* ContextMap safety-flag */
 } CtxBase;
 
 struct HashTable {
@@ -243,14 +255,14 @@ static void pw_free_all(Pwcm *p)
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
 /* ------------------------------------------------------------------ */
-static int g40A8F8(int a1, const void *mp, int a3, int a4)
+PWCM_INLINE int g40A8F8(int a1, const void *mp, int a3, int a4)
 {
     const u8 *m = (const u8 *)mp;
     a3 &= 0xFF; a4 &= 0xFF;
     return *(const int *)(m + 4 * (a3 + ((a1 & 0x1F) << 8)) + 4) +
            *(const int *)(m + 4 * (a4 + (((a1 + 1) & 0x1F) << 8)) + 4);
 }
-static int g40A922(int a1, const void *mp, int a3, int a4, int a5)
+PWCM_INLINE int g40A922(int a1, const void *mp, int a3, int a4, int a5)
 {
     const u8 *m = (const u8 *)mp;
     a3 &= 0xFF; a4 &= 0xFF; a5 &= 0xFF;
@@ -258,7 +270,7 @@ static int g40A922(int a1, const void *mp, int a3, int a4, int a5)
            *(const int *)(m + 4 * (a5 + (((a1 + 2) & 0x1F) << 8)) + 4) +
            *(const int *)(m + 4 * (a4 + (((a1 + 1) & 0x1F) << 8)) + 4);
 }
-static int g40A962(int a1, const void *mp, int a3, int a4, int a5, int a6)
+PWCM_INLINE int g40A962(int a1, const void *mp, int a3, int a4, int a5, int a6)
 {
     const u8 *m = (const u8 *)mp;
     a3 &= 0xFF; a4 &= 0xFF; a5 &= 0xFF; a6 &= 0xFF;
@@ -267,7 +279,7 @@ static int g40A962(int a1, const void *mp, int a3, int a4, int a5, int a6)
            *(const int *)(m + 4 * (a5 + (((a1 + 2) & 0x1F) << 8)) + 4) +
            *(const int *)(m + 4 * (a4 + (((a1 + 1) & 0x1F) << 8)) + 4);
 }
-static int g40A9B7(int a1, const void *mp, int a3, int a4, int a5, int a6, int a7)
+PWCM_INLINE int g40A9B7(int a1, const void *mp, int a3, int a4, int a5, int a6, int a7)
 {
     const u8 *m = (const u8 *)mp;
     a3 &= 0xFF; a4 &= 0xFF; a5 &= 0xFF; a6 &= 0xFF; a7 &= 0xFF;
@@ -280,7 +292,7 @@ static int g40A9B7(int a1, const void *mp, int a3, int a4, int a5, int a6, int a
 
 static int abs32(int x) { return x < 0 ? -x : x; }
 
-static void g412104(u8 *p, int a2)
+PWCM_INLINE void g412104(u8 *p, int a2)
 {
     *p = (u8)(*p + (u8)a2);
     p[1]++;
@@ -290,14 +302,14 @@ static void g412104(u8 *p, int a2)
     }
 }
 
-static int g4121AD(const u8 *p)
+PWCM_INLINE int g4121AD(const u8 *p)
 {
     int i, r = 0;
     for (i = 0; i < 15; i++)
         r += g_word9[p[i + 1]];
     return r;
 }
-static int g4121CA(const u8 *p)
+PWCM_INLINE int g4121CA(const u8 *p)
 {
     int i, r = 0;
     for (i = 0; i < 15; i++)
@@ -305,7 +317,7 @@ static int g4121CA(const u8 *p)
     return r;
 }
 
-static int g4121E7(int a1)
+PWCM_INLINE int g4121E7(int a1)
 {
     if (a1 > 2047) return 4095;
     if (a1 < -2047) return 0;
@@ -313,22 +325,36 @@ static int g4121E7(int a1)
             pwcm_squash_t[(a1 >> 7) + 17] * (a1 & 127) + 64) >> 7;
 }
 
-static int g41237C(const short *a, const short *b, int n)
+PWCM_INLINE int g41237C(const short *a, const short *b, int n)
 {
-    int v3, v6 = 0;
-    for (v3 = 0; v3 < n; v3 += 2) {
+    int v3 = 0, v6 = 0;
+#if defined(__SSE2__)
+    __m128i acc = _mm_setzero_si128();
+    for (v3 = 0; v3 + 8 <= n; v3 += 8) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(const void *)(a + v3));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(const void *)(b + v3));
+        __m128i p = _mm_madd_epi16(va, vb);
+        acc = _mm_add_epi32(acc, _mm_srai_epi32(p, 8));
+    }
+    {
+        int tmp[4];
+        _mm_storeu_si128((__m128i *)(void *)tmp, acc);
+        v6 = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    }
+#endif
+    for (; v3 < n; v3 += 2) {
         v6 += ((int)a[v3 + 1] * (int)b[v3 + 1] +
                (int)a[v3] * (int)b[v3]) >> 8;
     }
     return v6;
 }
 
-static void pred_append(Predictor *pr, int val)
+PWCM_INLINE void pred_append(Predictor *pr, int val)
 {
     pr->inputs[pr->count++] = (short)val;
 }
 
-static int g4123C7(Predictor *i)
+PWCM_INLINE int g4123C7(Predictor *i)
 {
     while (i->nout > 1) {
         int k;
@@ -352,11 +378,27 @@ static int g4123C7(Predictor *i)
     }
 }
 
-static void g412450(int count, const short *inputs, short *weights, int delta)
+PWCM_INLINE void g412450(int count, const short *inputs, short *weights, int delta)
 {
     int n = (count + 7) & ~7;
-    int k;
-    for (k = 0; k < n; k++) {
+    int k = 0;
+#if defined(__SSE2__)
+    {
+        __m128i vd = _mm_set1_epi16((short)delta);
+        __m128i one = _mm_set1_epi16(1);
+        for (; k + 8 <= n; k += 8) {
+            __m128i in = _mm_loadu_si128((const __m128i *)(const void *)(inputs + k));
+            __m128i w = _mm_loadu_si128((const __m128i *)(const void *)(weights + k));
+            __m128i lo = _mm_mullo_epi16(vd, in);
+            __m128i hi = _mm_mulhi_epi16(vd, in);
+            __m128i sh = _mm_or_si128(_mm_slli_epi16(hi, 1), _mm_srli_epi16(lo, 15));
+            __m128i adj = _mm_srai_epi16(_mm_add_epi16(sh, one), 1);
+            w = _mm_adds_epi16(w, adj);
+            _mm_storeu_si128((__m128i *)(void *)(weights + k), w);
+        }
+    }
+#endif
+    for (; k < n; k++) {
         int v = (int)weights[k] +
                 ((((int)(short)((delta * (int)inputs[k]) >> 15)) + 1) >> 1);
         if (v < -32768) v = -32768;
@@ -365,7 +407,7 @@ static void g412450(int count, const short *inputs, short *weights, int delta)
     }
 }
 
-static void g412508(int a1, Predictor *a2)
+PWCM_INLINE void g412508(int a1, Predictor *a2)
 {
     int v2 = 8 * ((a1 << 12) - a2->out[0]);
     int v3, i = v2 - (v2 == 0x8000);
@@ -379,7 +421,7 @@ static void g412508(int a1, Predictor *a2)
     a2->count = 0;
 }
 
-static void g41249F(Predictor *a1, int a2)
+PWCM_INLINE void g41249F(Predictor *a1, int a2)
 {
     int k;
     for (k = 0; k < a1->nout; k++) {
@@ -436,21 +478,22 @@ static void g4126C6(u8 *m)
 
 static void g41275E(CtxBase *o, u8 *modelraw)
 {
+    (void)modelraw;
     g4125D8(o->probs);
     o->rec = NULL;
     o->f0 = -1;
-    o->model = modelraw;
     o->f4 = 1;
-    o->tail[0] = 0;
+    o->cmflag = 0;
 }
 
 static void g412D5D(Coder2 *o, u8 *modelraw)
 {
-    pwcm_init_state_table(o->b.probs, o->b.tail, o->table);
+    (void)modelraw;
+    pwcm_init_state_table(o->b.probs, g_state_trans, o->table);
     o->b.rec = NULL;
     o->b.f0 = -1;
-    o->b.model = modelraw;
     o->b.f4 = 1;
+    o->b.cmflag = 0;
 }
 
 
@@ -729,7 +772,7 @@ static int g40FA6D(int a1, int *a2)
     return result;
 }
 
-static int g40FAC8(int a1, int a2, int *a3)
+PWCM_INLINE int g40FAC8(int a1, int a2, int *a3)
 {
     int v3 = a1 + 256;
     int v4 = a2 + 256;
@@ -739,7 +782,7 @@ static int g40FAC8(int a1, int a2, int *a3)
     return r;
 }
 
-static void g412787(ContextMap *o, int a2, Predictor *pr, int a4)
+PWCM_INLINE void g412787(ContextMap *o, int a2, Predictor *pr, int a4)
 {
     u8 *v4 = o->b.rec;
     if (!v4) { pred_append(pr, 0); return; }
@@ -754,7 +797,7 @@ static void g412787(ContextMap *o, int a2, Predictor *pr, int a4)
     }
 }
 
-static void g4127FF(ContextMap *o, Predictor *pr, int a3, int a4)
+PWCM_INLINE void g4127FF(ContextMap *o, Predictor *pr, int a3, int a4)
 {
     u8 *v5 = o->b.rec;
     if (v5) {
@@ -777,7 +820,7 @@ static void g4127FF(ContextMap *o, Predictor *pr, int a3, int a4)
     }
 }
 
-static void g4128A1(ContextMap *o, Predictor *pr, int a3, int a4)
+PWCM_INLINE void g4128A1(ContextMap *o, Predictor *pr, int a3, int a4)
 {
     u8 *v4 = o->b.rec;
     if (v4) {
@@ -795,7 +838,7 @@ static void g4128A1(ContextMap *o, Predictor *pr, int a3, int a4)
         if (o->b.f0 > 0) v8 >>= o->b.f0;
         pred_append(pr, (short)v8);
         pred_append(pr, (short)g_word7[*v13]);
-        o->b.tail[0] = 1;
+        o->b.cmflag = 1;
     } else {
         pred_append(pr, 0);
         pred_append(pr, 0);
@@ -803,7 +846,7 @@ static void g4128A1(ContextMap *o, Predictor *pr, int a3, int a4)
     }
 }
 
-static void g41296E(ContextMap *o, Predictor *pr, int a3, int a4)
+PWCM_INLINE void g41296E(ContextMap *o, Predictor *pr, int a3, int a4)
 {
     u8 *v4 = o->b.rec;
     if (v4) {
@@ -816,14 +859,14 @@ static void g41296E(ContextMap *o, Predictor *pr, int a3, int a4)
                    (16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - v11)) & 2) - 16);
         pred_append(pr, (short)v10);
         pred_append(pr, (short)g_word7[*v6]);
-        o->b.tail[0] = 1;
+        o->b.cmflag = 1;
     } else {
         pred_append(pr, 0);
         pred_append(pr, 0);
     }
 }
 
-static void g412D80(Predictor *pr, int a2, Coder2 *o)
+PWCM_INLINE void g412D80(Predictor *pr, int a2, Coder2 *o)
 {
     u8 *v3 = o->b.rec;
     if (v3) {
@@ -837,31 +880,33 @@ static void g412D80(Predictor *pr, int a2, Coder2 *o)
     }
 }
 
-static void g412A19(CtxBase *o, int a2, int a3)
+PWCM_INLINE void g412A19(CtxBase *o, int a2, int a3)
 {
     int v4 = a3;
     u8 *v3 = o->rec;
     if (v3) {
-        int v6;
-        if (o->tail[0]) {
+        u8 st;
+        if (o->cmflag) {
             short *v5 = &o->probs[(u8)v3[a2]];
             int old = (u16)*v5;
             int d = (a3 << 15) - old;
             *v5 = (short)(old + (d >> 7));
+            o->cmflag = 0;
         }
-        v6 = (o->f0 <= 1);
-        o->tail[0] = 0;
-        if (!v6)
-            v3[a2] = pwcm_byte970[2 * (u8)v3[a2] + v4];
-        v3[a2] = pwcm_byte970[2 * (u8)v3[a2] + v4];
+        st = v3[a2];
+        if (o->f0 > 1) {
+            v3[a2] = g_trans2[2 * (int)st + v4];
+        } else {
+            v3[a2] = pwcm_byte970[2 * (int)st + v4];
+        }
         if (a2 & 8) {
-            u8 *v7 = o->rec;
             int v8 = v4 | (2 * a2);
+            u8 old = v3[0];
             o->f4 = v8;
-            if ((((u8)v8 ^ *v7) & 0xF) != 0) {
-                *v7 = (u8)(v8 & 0xF);
-            } else if (*v7 < 0xF0) {
-                *v7 = (u8)(*v7 + 16);
+            if ((((u8)v8 ^ old) & 0xF) != 0) {
+                v3[0] = (u8)(v8 & 0xF);
+            } else if (old < 0xF0) {
+                v3[0] = (u8)(old + 16);
             }
         }
     } else if (a2 & 8) {
@@ -869,7 +914,7 @@ static void g412A19(CtxBase *o, int a2, int a3)
     }
 }
 
-static void g412DD6(Coder2 *o, int a2, int a3)
+PWCM_INLINE void g412DD6(Coder2 *o, int a2, int a3)
 {
     u8 *v3 = o->b.rec;
     if (v3) {
@@ -885,7 +930,7 @@ static void g412DD6(Coder2 *o, int a2, int a3)
     }
 }
 
-static void ctx_lookup(CtxBase *b, HashTable *ht, int *p_off,
+PWCM_INLINE void ctx_lookup(CtxBase *b, HashTable *ht, int *p_off,
                        int *p_key1, int *p_key2, int a2, int a3)
 {
     int v4, v5, v6;
@@ -911,17 +956,17 @@ static void ctx_lookup(CtxBase *b, HashTable *ht, int *p_off,
     if (*(int *)B == a3) b->rec = B + 4;
 }
 
-static void cm_lookup(ContextMap *o, int a2, int a3)
+PWCM_INLINE void cm_lookup(ContextMap *o, int a2, int a3)
 {
     ctx_lookup(&o->b, o->ht, &o->off, &o->key1, &o->key2, a2, a3);
 }
 
-static void coder_lookup(Coder2 *o, int a2, int a3)
+PWCM_INLINE void coder_lookup(Coder2 *o, int a2, int a3)
 {
     ctx_lookup(&o->b, o->ht, &o->off, &o->key1, &o->key2, a2, a3);
 }
 
-static void ctx_rotate(CtxBase *b, HashTable *ht, int off, int key2)
+PWCM_INLINE void ctx_rotate(CtxBase *b, HashTable *ht, int off, int key2)
 {
     u8 *B = ht->buf + off;
     u8 save[16];
@@ -938,7 +983,7 @@ static void ctx_rotate(CtxBase *b, HashTable *ht, int off, int key2)
     }
 }
 
-static void g412AC2(ContextMap *o, int a1, int a3, int a4)
+PWCM_INLINE void g412AC2(ContextMap *o, int a1, int a3, int a4)
 {
     int result = a4 & 3;
     g412A19(&o->b, a1, a3);
@@ -991,7 +1036,7 @@ LABEL_23:
     }
 }
 
-static void g412E29(Coder2 *o, int a2, int a3, int a4)
+PWCM_INLINE void g412E29(Coder2 *o, int a2, int a3, int a4)
 {
     int result = a4 & 3;
     g412DD6(o, a2, a3);
@@ -2931,13 +2976,39 @@ LABEL_64:
 
 
 
+static void pwcm_update_group(Pwcm *p, u32 base, int count, int key, int bit, int bitpos)
+{
+    int i;
+    if ((bitpos & 3) == 3) {
+        for (i = 0; i < count; i++)
+            g412AC2((ContextMap *)MPTR(p, base + 4u * (u32)i), key, bit, bitpos);
+    } else {
+        for (i = 0; i < count; i++) {
+            ContextMap *cm = (ContextMap *)MPTR(p, base + 4u * (u32)i);
+            g412A19(&cm->b, key, bit);
+        }
+    }
+}
+
+static void pwcm_update_coders(Pwcm *p, u32 base, int count, int key, int bit, int bitpos)
+{
+    int i;
+    if ((bitpos & 3) == 3) {
+        for (i = 0; i < count; i++)
+            g412E29((Coder2 *)MPTR(p, base + 4u * (u32)i), bit, key, bitpos);
+    } else {
+        for (i = 0; i < count; i++) {
+            Coder2 *co = (Coder2 *)MPTR(p, base + 4u * (u32)i);
+            g412DD6(co, bit, key);
+        }
+    }
+}
+
 static int g4185E0(Pwcm *p, int a2)
 {
   u8 *a1 = p->raw;
   Predictor *pr = (Predictor *)MPTR(p, 51564);
   u8 *mul = (u8 *)MPTR(p, 53336);
-  ContextMap *cm;
-  Coder2 *co;
   u16 *v2; 
   u16 *v3; 
   int v4; 
@@ -3044,49 +3115,34 @@ static int g4185E0(Pwcm *p, int a2)
   v36 = 0;
   if ( *(int *)(a1 + 32796) > 0 )
   {
-    for ( v36 = 0; v36 < (int)*(u32 *)(a1 + 32796); v36++ )
-    {
-      cm = (ContextMap *)MPTR(p, 32848 + 4 * v36);
-      g412AC2(cm, (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
-    }
+    pwcm_update_group(p, 32848u, (int)*(u32 *)(a1 + 32796),
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
   }
   g412A19(&((ContextMap *)MPTR(p, 33476))->b, (int)*(u32 *)(a1 + 32780), a2);
   g412A19(&((ContextMap *)MPTR(p, 33472))->b, (int)*(u32 *)(a1 + 32780), a2);
   v36 = 0;
   if ( *(int *)(a1 + 33104) > 0 )
   {
-    for ( v36 = 0; v36 < (int)*(u32 *)(a1 + 33104); v36++ )
-    {
-      cm = (ContextMap *)MPTR(p, 33108 + 4 * v36);
-      g412AC2(cm, (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
-    }
+    pwcm_update_group(p, 33108u, (int)*(u32 *)(a1 + 33104),
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
   }
   v36 = 0;
   if ( *(int *)(a1 + 33236) > 0 )
   {
-    for ( v36 = 0; v36 < (int)*(u32 *)(a1 + 33236); v36++ )
-    {
-      cm = (ContextMap *)MPTR(p, 33240 + 4 * v36);
-      g412AC2(cm, (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
-    }
+    pwcm_update_group(p, 33240u, (int)*(u32 *)(a1 + 33236),
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
   }
   v36 = 0;
   if ( *(int *)(a1 + 33436) > 0 )
   {
-    for ( v36 = 0; v36 < (int)*(u32 *)(a1 + 33436); v36++ )
-    {
-      co = (Coder2 *)MPTR(p, 33440 + 4 * v36);
-      g412E29(co, a2, (int)*(u32 *)(a1 + 32780), (int)*(u32 *)(a1 + 32776));
-    }
+    pwcm_update_coders(p, 33440u, (int)*(u32 *)(a1 + 33436),
+                       (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
   }
   v36 = 0;
   if ( *(int *)(a1 + 33368) > 0 )
   {
-    for ( v36 = 0; v36 < (int)*(u32 *)(a1 + 33368); v36++ )
-    {
-      cm = (ContextMap *)MPTR(p, 33372 + 4 * v36);
-      g412AC2(cm, (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
-    }
+    pwcm_update_group(p, 33372u, (int)*(u32 *)(a1 + 33368),
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
   }
   v27 = (u16 *)(a1 + 2 * mul[*(u32 *)(a1 + 53320)] + 50630);
   *v27 += ((a2 << 15) - (u16)*v27) >> 7;
