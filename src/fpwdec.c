@@ -8,6 +8,18 @@
 #include "fpwdec_tables.h"
 #include "fpwenc_tables.h"
 #include "fpwdec.h"
+#if defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_IX86))
+#include <emmintrin.h>
+#define FPW_SSE2 1
+#endif
+
+#if defined(_MSC_VER)
+#define FPW_INLINE static __forceinline
+#elif defined(__GNUC__)
+#define FPW_INLINE static __inline__ __attribute__((always_inline))
+#else
+#define FPW_INLINE static
+#endif
 
 typedef unsigned char u8;
 typedef signed char i8;
@@ -89,6 +101,8 @@ static i16 g_inv_squash[4096];
 static i16 g_44F5B0[256];
 static i16 g_44F7B0[256];
 static i32 g_44F9B0[256];
+static u8 g_fpw_trans2[512];
+static u8 g_fpw_mask_next[4096];
 static int g_tables_done = 0;
 
 static i32 squash(i32 x)
@@ -130,6 +144,17 @@ static void init_tables(void)
         g_44F5B0[i] = (i16)q;
         g_44F7B0[i] = g_inv_squash[q];
         g_44F9B0[i] = ecx * 256 + i;
+    }
+    for (i = 0; i < 512; i++)
+        g_fpw_trans2[i] = g_fpw_byte_436970[2 * g_fpw_byte_436970[i] + (i & 1)];
+    for (i = 0; i < 4096; i++) {
+        i32 tgt = (i >> 8) & 0xF;
+        i32 old = i & 0xFF;
+        i32 nv;
+        if ((tgt ^ old) & 0xF) nv = tgt;
+        else if (old < 0xF0) nv = old + 16;
+        else nv = old;
+        g_fpw_mask_next[i] = (u8)nv;
     }
 }
 
@@ -314,7 +339,7 @@ static i32 rng_quint(FPWCtx *c, i32 idx, u8 a3, u8 a4, u8 a5, u8 a6, u8 a7)
 /* ------------------------------------------------------------------ */
 /* mixer model (sub_412282 etc)                                       */
 /* ------------------------------------------------------------------ */
-static void mix_push(FPWCtx *c, Mixer *m, i32 val)
+FPW_INLINE void mix_push(FPWCtx *c, Mixer *m, i32 val)
 {
     (void)c;
     if (!m) return;
@@ -322,6 +347,24 @@ static void mix_push(FPWCtx *c, Mixer *m, i32 val)
         m->inBuf[m->count++] = (i16)val;
         if (m->count < 128)
             m->inBuf[m->count] = 0;
+    }
+}
+
+FPW_INLINE void mix_push2(FPWCtx *c, Mixer *m, i32 v0, i32 v1)
+{
+    i32 n;
+    (void)c;
+    if (!m) return;
+    n = m->count;
+    if (n >= 0 && n < 128) {
+        m->inBuf[n] = (i16)v0;
+        if (n + 1 < 128) {
+            m->inBuf[n + 1] = (i16)v1;
+            m->count = n + 2;
+            if (n + 2 < 128) m->inBuf[n + 2] = 0;
+        } else {
+            m->count = n + 1;
+        }
     }
 }
 
@@ -351,22 +394,54 @@ static void mixer_free(Mixer *m)
     free(m);
 }
 
-static i32 mixer_dot(const i16 *in, const i16 *w, i32 len)
+FPW_INLINE i32 mixer_dot(const i16 *in, const i16 *w, i32 len)
 {
     i32 acc = 0;
-    i32 j;
-    for (j = 0; j < len; j += 2) {
+    i32 j = 0;
+#ifdef FPW_SSE2
+    {
+        __m128i a0 = _mm_setzero_si128();
+        for (; j + 8 <= len; j += 8) {
+            __m128i va = _mm_loadu_si128((const __m128i *)(const void *)(in + j));
+            __m128i vw = _mm_loadu_si128((const __m128i *)(const void *)(w + j));
+            __m128i p = _mm_madd_epi16(va, vw);
+            a0 = _mm_add_epi32(a0, _mm_srai_epi32(p, 8));
+        }
+        {
+            i32 tmp[4];
+            _mm_storeu_si128((__m128i *)(void *)tmp, a0);
+            acc = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        }
+    }
+#endif
+    for (; j < len; j += 2) {
         i32 s = (i32)w[j] * (i32)in[j] + (i32)w[j + 1] * (i32)in[j + 1];
         acc += (s >> 8);
     }
     return acc;
 }
 
-static void mixer_update_row(i32 len, const i16 *in, i16 *w, i32 delta)
+FPW_INLINE void mixer_update_row(i32 len, const i16 *in, i16 *w, i32 delta)
 {
     i32 n = (len + 7) & ~7;
-    i32 i;
-    for (i = 0; i < n; i++) {
+    i32 i = 0;
+#ifdef FPW_SSE2
+    {
+        __m128i vd = _mm_set1_epi16((i16)delta);
+        __m128i one = _mm_set1_epi16(1);
+        for (; i + 8 <= n; i += 8) {
+            __m128i vin = _mm_loadu_si128((const __m128i *)(const void *)(in + i));
+            __m128i vw = _mm_loadu_si128((const __m128i *)(const void *)(w + i));
+            __m128i lo = _mm_mullo_epi16(vd, vin);
+            __m128i hi = _mm_mulhi_epi16(vd, vin);
+            __m128i sh = _mm_or_si128(_mm_slli_epi16(hi, 1), _mm_srli_epi16(lo, 15));
+            __m128i adj = _mm_srai_epi16(_mm_add_epi16(sh, one), 1);
+            vw = _mm_adds_epi16(vw, adj);
+            _mm_storeu_si128((__m128i *)(void *)(w + i), vw);
+        }
+    }
+#endif
+    for (; i < n; i++) {
         i32 prod = delta * (i32)in[i];
         i16 sh = (i16)(prod >> 15);
         i32 upd = (((i32)sh + 1) >> 1);
@@ -472,7 +547,7 @@ static SaveModel *save_model_new(FPWCtx *c)
     return m;
 }
 
-static void save_model_predict(FPWCtx *c, SaveModel *m, i32 a2, Mixer *mixer)
+FPW_INLINE void save_model_predict(FPWCtx *c, SaveModel *m, i32 a2, Mixer *mixer)
 {
     if (m->state)
         mix_push(c, mixer, (i32)g_44F7B0[m->state[a2]]);
@@ -480,7 +555,7 @@ static void save_model_predict(FPWCtx *c, SaveModel *m, i32 a2, Mixer *mixer)
         mix_push(c, mixer, 0);
 }
 
-static void save_model_update(FPWCtx *c, SaveModel *m, i32 a2, i32 a3)
+FPW_INLINE void save_model_update(FPWCtx *c, SaveModel *m, i32 a2, i32 a3)
 {
     u8 *v3 = m->state;
     (void)c;
@@ -497,13 +572,14 @@ static void save_model_update(FPWCtx *c, SaveModel *m, i32 a2, i32 a3)
 }
 
 /* forward */
-static void model_set_cache(FPWCtx *c, ModelA *m, i32 a2, i32 a3);
+FPW_INLINE void model_set_cache(FPWCtx *c, ModelA *m, i32 a2, i32 a3);
 
-static void model_a19(FPWCtx *c, ModelA *m, i32 prevctx, i32 bit)
+FPW_INLINE void model_a19(FPWCtx *c, ModelA *m, i32 prevctx, i32 bit)
 {
     u8 *st = m->state;
     (void)c;
     if (st) {
+        u8 stv;
         if (m->flag528) {
             i16 *p = &m->table[st[prevctx]];
             i32 val = (bit << 15) - (i32)(u16)(*p);
@@ -511,25 +587,22 @@ static void model_a19(FPWCtx *c, ModelA *m, i32 prevctx, i32 bit)
             *p = (i16)((u16)(*p) + (u16)val);
         }
         m->flag528 = 0;
-        if (m->f0 > 1)
-            st[prevctx] = g_fpw_byte_436970[2 * st[prevctx] + bit];
-        st[prevctx] = g_fpw_byte_436970[2 * st[prevctx] + bit];
+        stv = st[prevctx];
+        {
+            const u8 *tab = (m->f0 > 1) ? g_fpw_trans2 : g_fpw_byte_436970;
+            st[prevctx] = tab[2 * (i32)stv + bit];
+        }
         if (prevctx & 8) {
             i32 v8 = bit | (2 * prevctx);
-            u8 b = *st;
             m->f4 = v8;
-            if (((u8)v8 ^ b) & 0xF) {
-                *st = (u8)(v8 & 0xF);
-            } else if (b < 0xF0) {
-                *st = (u8)(b + 0x10);
-            }
+            st[0] = g_fpw_mask_next[((v8 & 0xF) << 8) | st[0]];
         }
     } else if (prevctx & 8) {
         m->f4 = bit | (2 * prevctx);
     }
 }
 
-static void model_a_ac2(FPWCtx *c, i32 prevctx, ModelA *m, i32 bit, i32 bitpos)
+FPW_INLINE void model_a_ac2(FPWCtx *c, i32 prevctx, ModelA *m, i32 bit, i32 bitpos)
 {
     StateMap *map;
     u8 *slot;
@@ -662,7 +735,7 @@ label23:
     }
 }
 
-static void model_set_cache(FPWCtx *c, ModelA *m, i32 a2, i32 a3)
+FPW_INLINE void model_set_cache(FPWCtx *c, ModelA *m, i32 a2, i32 a3)
 {
     StateMap *v3 = m->map;
     u32 v4, v5;
@@ -691,7 +764,7 @@ static void model_set_cache(FPWCtx *c, ModelA *m, i32 a2, i32 a3)
         m->state = v7 + 4;
 }
 
-static void model_a_predict(FPWCtx *c, ModelA *m, i32 a2, Mixer *mixer, i32 a4)
+FPW_INLINE void model_a_predict(FPWCtx *c, ModelA *m, i32 a2, Mixer *mixer, i32 a4)
 {
     u8 *v4 = m->state;
     (void)c;
@@ -702,15 +775,14 @@ static void model_a_predict(FPWCtx *c, ModelA *m, i32 a2, Mixer *mixer, i32 a4)
     {
         i32 v5 = (i32)g_44F7B0[v4[a2]];
         i32 v6 = (*v4 & 0xF) + 16;
-        if ((v6 >> (4 - (a4 & 3))) == a2) {
-            i32 term = 16 * (((2 * v6) >> (3 - (a4 & 3))) & 2) - 16;
-            v5 += ((*v4 >> 4) + 1) * term;
-        }
+        i32 hit = ((v6 >> (4 - (a4 & 3))) == a2);
+        i32 term = 16 * (((2 * v6) >> (3 - (a4 & 3))) & 2) - 16;
+        v5 += hit * (((*v4 >> 4) + 1) * term);
         mix_push(c, mixer, v5);
     }
 }
 
-static void model_a_predict2(FPWCtx *c, ModelA *m, i32 a3, Mixer *mixer, i32 a4)
+FPW_INLINE void model_a_predict2(FPWCtx *c, ModelA *m, i32 a3, Mixer *mixer, i32 a4)
 {
     u8 *v4 = m->state;
     (void)c;
@@ -724,12 +796,10 @@ static void model_a_predict2(FPWCtx *c, ModelA *m, i32 a3, Mixer *mixer, i32 a4)
         i32 v5 = (i32)v4[0];
         i32 tblv = (i32)m->table[v4[a3]];
         i32 v10 = (i32)g_inv_squash[tblv >> 3];
-        if ((((v5 & 0xF) + 16) >> (4 - (a4 & 3))) == a3) {
-            i32 term = 16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - (a4 & 3))) & 2) - 16;
-            v10 += ((v5 >> 4) + 1) * term;
-        }
-        mix_push(c, mixer, v10);
-        mix_push(c, mixer, (i32)g_44F7B0[*v6]);
+        i32 hit = ((((v5 & 0xF) + 16) >> (4 - (a4 & 3))) == a3);
+        i32 term = 16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - (a4 & 3))) & 2) - 16;
+        v10 += hit * (((v5 >> 4) + 1) * term);
+        mix_push2(c, mixer, v10, (i32)g_44F7B0[*v6]);
         m->flag528 = 1;
     }
 }
@@ -1698,6 +1768,9 @@ static i32 bitstat_range(const BitStat *bs, i32 a1, i32 a2)
 static i32 pred_dc74(FPWCtx *c, u32 a2)
 {
     i32 mode = (i32)V32(c, 32772);
+    i32 prevctx = (i32)V32(c, 32780);
+    i32 bitpos = (i32)V32(c, 32776);
+    i32 lastb = (i32)V32(c, 32784);
     i32 v6, v8, v10, v12;
     Mixer *mix;
 
@@ -1707,12 +1780,12 @@ static i32 pred_dc74(FPWCtx *c, u32 a2)
             i32 k;
             for (k = 0; k < cnt; k++) {
                 if (c->ctx_models[k])
-                    model_a_predict2(c, c->ctx_models[k], (i32)V32(c, 32780), c->mixer, (i32)V32(c, 32776));
+                    model_a_predict2(c, c->ctx_models[k], prevctx, c->mixer, bitpos);
             }
         }
     }
-    if (c->sv33088) save_model_predict(c, c->sv33088, (i32)V32(c, 32784), c->mixer);
-    if (c->sv33084) save_model_predict(c, c->sv33084, (i32)V32(c, 32784), c->mixer);
+    if (c->sv33088) save_model_predict(c, c->sv33088, lastb, c->mixer);
+    if (c->sv33084) save_model_predict(c, c->sv33084, lastb, c->mixer);
     mix_push(c, c->mixer, 0);
 
     if (mode < 3) {
@@ -1721,20 +1794,20 @@ static i32 pred_dc74(FPWCtx *c, u32 a2)
             cnt = (i32)V32(c, 32976);
             for (v6 = 0; v6 < cnt; v6++)
                 if (c->m32980[v6])
-                    model_a_predict(c, c->m32980[v6], (i32)V32(c, 32780), c->mixer, (i32)V32(c, 32776));
+                    model_a_predict(c, c->m32980[v6], prevctx, c->mixer, bitpos);
         }
         cnt = (i32)V32(c, 33012);
         if (cnt > 0) {
             for (v8 = 0; v8 < cnt; v8++)
                 if (c->m33016[v8])
-                    model_a_predict(c, c->m33016[v8], (i32)V32(c, 32780), c->mixer, (i32)V32(c, 32776));
+                    model_a_predict(c, c->m33016[v8], prevctx, c->mixer, bitpos);
         }
         v10 = (i32)V32(c, 33048) - 1;
         if (V8(c, 46400)) v10 = (i32)V32(c, 33048);
         if (v10 > 0) {
             for (v12 = 0; v12 < v10; v12++)
                 if (c->m33052[v12])
-                    model_a_predict(c, c->m33052[v12], (i32)V32(c, 32780), c->mixer, (i32)V32(c, 32776));
+                    model_a_predict(c, c->m33052[v12], prevctx, c->mixer, bitpos);
         }
     }
 
@@ -1864,6 +1937,9 @@ static void bitstat_update(i16 a1, BitStat *bs)
 static void pred_e1be(FPWCtx *c, i32 a2)
 {
     i32 mode = (i32)V32(c, 32772);
+    i32 prevctx = (i32)V32(c, 32780);
+    i32 bitpos = (i32)V32(c, 32776);
+    i32 fast = ((bitpos & 3) != 3);
     i32 v12, v14, result;
     i32 k;
 
@@ -1883,8 +1959,11 @@ static void pred_e1be(FPWCtx *c, i32 a2)
     if (!V8(c, 32844)) {
         i32 cnt = (i32)V32(c, 32796);
         for (k = 0; k < cnt; k++) {
-            if (c->ctx_models[k])
-                model_a_ac2(c, (i32)V32(c, 32780), c->ctx_models[k], a2, (i32)V32(c, 32776));
+            ModelA *m = c->ctx_models[k];
+            if (m) {
+                if (fast) model_a19(c, m, prevctx, a2);
+                else model_a_ac2(c, prevctx, m, a2, bitpos);
+            }
         }
     }
     if (c->sv33088) save_model_update(c, c->sv33088, (i32)V32(c, 32784), a2);
@@ -1894,23 +1973,32 @@ static void pred_e1be(FPWCtx *c, i32 a2)
         if (!V8(c, 46400)) {
             i32 cnt = (i32)V32(c, 32976);
             for (k = 0; k < cnt; k++) {
-                if (c->m32980[k])
-                    model_a_ac2(c, (i32)V32(c, 32780), c->m32980[k], a2, (i32)V32(c, 32776));
+                ModelA *m = c->m32980[k];
+                if (m) {
+                    if (fast) model_a19(c, m, prevctx, a2);
+                    else model_a_ac2(c, prevctx, m, a2, bitpos);
+                }
             }
         }
         {
             i32 cnt = (i32)V32(c, 33012);
             for (k = 0; k < cnt; k++) {
-                if (c->m33016[k])
-                    model_a_ac2(c, (i32)V32(c, 32780), c->m33016[k], a2, (i32)V32(c, 32776));
+                ModelA *m = c->m33016[k];
+                if (m) {
+                    if (fast) model_a19(c, m, prevctx, a2);
+                    else model_a_ac2(c, prevctx, m, a2, bitpos);
+                }
             }
         }
         {
             i32 v10 = (i32)V32(c, 33048) - 1;
             if (V8(c, 46400)) v10 = (i32)V32(c, 33048);
             for (k = 0; k < v10; k++) {
-                if (c->m33052[k])
-                    model_a_ac2(c, (i32)V32(c, 32780), c->m33052[k], a2, (i32)V32(c, 32776));
+                ModelA *m = c->m33052[k];
+                if (m) {
+                    if (fast) model_a19(c, m, prevctx, a2);
+                    else model_a_ac2(c, prevctx, m, a2, bitpos);
+                }
             }
         }
     }

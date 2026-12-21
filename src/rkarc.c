@@ -2202,6 +2202,32 @@ static u8 *modern_ppmd_text_payload(const u8 *raw, u32 fsz,
         }
         return payload;
     }
+    if (!(opts && opts->side_channel) &&
+        (!opts || (opts->profile == RK_PROFILE_NONE && !opts->ppmd_order_set))) {
+        static const u32 orders[4] = { 5u, 8u, 12u, 16u };
+        u8 *best = 0;
+        u32 best_len = 0;
+        u32 oi;
+        for (oi = 0; oi < 4u; ++oi) {
+            u32 cand_len = 0;
+            u8 *cand = ppmd_text_compress_ex(raw, fsz, memory_mb, orders[oi],
+                                             outer, custom, custom_count,
+                                             meta, meta_len, open_end,
+                                             &cand_len);
+            if (!cand) continue;
+            if (!best || cand_len < best_len) {
+                free(best);
+                best = cand;
+                best_len = cand_len;
+            } else {
+                free(cand);
+            }
+        }
+        if (best) {
+            *outlen = best_len;
+            return best;
+        }
+    }
     return ppmd_text_compress_ex(raw, fsz, memory_mb, order, outer,
                                  custom, custom_count, meta, meta_len,
                                  open_end, outlen);

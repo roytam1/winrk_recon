@@ -4,14 +4,15 @@
 #include <math.h>
 #include "pwcmdec_tables.h"
 #if defined(_MSC_VER)
-#define PWCM_INLINE static __inline
+#define PWCM_INLINE static __forceinline
 #elif defined(__GNUC__)
 #define PWCM_INLINE static __inline__ __attribute__((always_inline))
 #else
 #define PWCM_INLINE static
 #endif
-#if defined(__SSE2__)
+#if defined(__SSE2__) || (defined(_MSC_VER) && defined(_M_IX86))
 #include <emmintrin.h>
+#define PWCM_SSE2 1
 #endif
 
 #if defined(_MSC_VER)
@@ -34,10 +35,12 @@ static u8    g_state_trans[512];
 static int   g_state_dword[256];
 static short g_word5[256];
 static short g_word7[256];
+static short g_word5_inv[256];
 static int   g_word9[256];
 static u8    g_byte_edb0[65536];
 static int   g_tables_ready = 0;
 static u8    g_trans2[512];
+static u8    g_mask_next[4096];
 
 static int pwcm_squash(int a1)
 {
@@ -112,6 +115,7 @@ static void pwcm_init_tables(void)
         int q = ((b * 8 + 1) << 12) / (ecx2 + 2);
         g_word5[i] = (short)q;
         g_word7[i] = g_inv_sig[q];
+        g_word5_inv[i] = g_inv_sig[q];
         g_word9[i] = (ecx2 << 8) + i;
     }
 
@@ -119,6 +123,15 @@ static void pwcm_init_tables(void)
     pwcm_init_state_table(g_state_probs, g_state_trans, g_state_dword);
     for (i = 0; i < 512; i++)
         g_trans2[i] = pwcm_byte970[2 * pwcm_byte970[i] + (i & 1)];
+    for (i = 0; i < 4096; i++) {
+        int tgt = (i >> 8) & 0xF;
+        int old = i & 0xFF;
+        int nv;
+        if ((tgt ^ old) & 0xF) nv = tgt;
+        else if (old < 0xF0) nv = old + 16;
+        else nv = old;
+        g_mask_next[i] = (u8)nv;
+    }
 
     /* 417898: hash-noise table byte_43EDB0 */
     ecx = 2;
@@ -147,6 +160,7 @@ typedef struct Predictor Predictor;
 typedef struct {
     int f0;             /* +0  */
     int f4;             /* +4  */
+    const u8 *trans;    /* current state transition table */
     u8 *rec;            /* +12 record pointer */
     short probs[256];   /* +16 */
     u8 cmflag;          /* ContextMap safety-flag */
@@ -328,7 +342,7 @@ PWCM_INLINE int g4121E7(int a1)
 PWCM_INLINE int g41237C(const short *a, const short *b, int n)
 {
     int v3 = 0, v6 = 0;
-#if defined(__SSE2__)
+#if defined(PWCM_SSE2)
     __m128i acc = _mm_setzero_si128();
     for (v3 = 0; v3 + 8 <= n; v3 += 8) {
         __m128i va = _mm_loadu_si128((const __m128i *)(const void *)(a + v3));
@@ -354,17 +368,90 @@ PWCM_INLINE void pred_append(Predictor *pr, int val)
     pr->inputs[pr->count++] = (short)val;
 }
 
+PWCM_INLINE void pred_append2(Predictor *pr, int v0, int v1)
+{
+    short *p = pr->inputs + pr->count;
+    p[0] = (short)v0;
+    p[1] = (short)v1;
+    pr->count += 2;
+}
+
+PWCM_INLINE void pred_append3(Predictor *pr, int v0, int v1, int v2)
+{
+    short *p = pr->inputs + pr->count;
+    p[0] = (short)v0;
+    p[1] = (short)v1;
+    p[2] = (short)v2;
+    pr->count += 3;
+}
+
+PWCM_INLINE void g41237C4(const short *a,
+                          const short *w0, const short *w1,
+                          const short *w2, const short *w3,
+                          int n, int *out)
+{
+    int v3 = 0;
+    int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#if defined(PWCM_SSE2)
+    __m128i a0 = _mm_setzero_si128();
+    __m128i a1 = _mm_setzero_si128();
+    __m128i a2 = _mm_setzero_si128();
+    __m128i a3 = _mm_setzero_si128();
+    for (; v3 + 8 <= n; v3 += 8) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(const void *)(a + v3));
+        __m128i p0 = _mm_madd_epi16(va, _mm_loadu_si128((const __m128i *)(const void *)(w0 + v3)));
+        __m128i p1 = _mm_madd_epi16(va, _mm_loadu_si128((const __m128i *)(const void *)(w1 + v3)));
+        __m128i p2 = _mm_madd_epi16(va, _mm_loadu_si128((const __m128i *)(const void *)(w2 + v3)));
+        __m128i p3 = _mm_madd_epi16(va, _mm_loadu_si128((const __m128i *)(const void *)(w3 + v3)));
+        a0 = _mm_add_epi32(a0, _mm_srai_epi32(p0, 8));
+        a1 = _mm_add_epi32(a1, _mm_srai_epi32(p1, 8));
+        a2 = _mm_add_epi32(a2, _mm_srai_epi32(p2, 8));
+        a3 = _mm_add_epi32(a3, _mm_srai_epi32(p3, 8));
+    }
+    {
+        int tmp[4];
+        _mm_storeu_si128((__m128i *)(void *)tmp, a0); s0 = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        _mm_storeu_si128((__m128i *)(void *)tmp, a1); s1 = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        _mm_storeu_si128((__m128i *)(void *)tmp, a2); s2 = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+        _mm_storeu_si128((__m128i *)(void *)tmp, a3); s3 = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    }
+#endif
+    for (; v3 < n; v3 += 2) {
+        int a0v = a[v3], a1v = a[v3 + 1];
+        s0 += ((int)w0[v3 + 1] * a1v + (int)w0[v3] * a0v) >> 8;
+        s1 += ((int)w1[v3 + 1] * a1v + (int)w1[v3] * a0v) >> 8;
+        s2 += ((int)w2[v3 + 1] * a1v + (int)w2[v3] * a0v) >> 8;
+        s3 += ((int)w3[v3 + 1] * a1v + (int)w3[v3] * a0v) >> 8;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+}
+
 PWCM_INLINE int g4123C7(Predictor *i)
 {
     while (i->nout > 1) {
         int k;
-        for (k = 0; k < i->nout; k++) {
-            int v4 = g41237C(i->inputs,
-                             i->weights + i->stride * i->idx[k],
-                             i->count);
-            int v5 = g4121E7(v4 >> 8);
-            i->out[k] = v5;
-            pred_append(i->child, g_inv_sig[v5]);
+        if (i->nout == 4) {
+            int outs[4];
+            int stride = i->stride;
+            const short *w = i->weights;
+            g41237C4(i->inputs,
+                      w + stride * i->idx[0], w + stride * i->idx[1],
+                      w + stride * i->idx[2], w + stride * i->idx[3],
+                      i->count, outs);
+            for (k = 0; k < 4; k++) {
+                int v5 = g4121E7(outs[k] >> 8);
+                i->out[k] = v5;
+                pred_append(i->child, g_inv_sig[v5]);
+            }
+        } else {
+            for (k = 0; k < i->nout; k++) {
+                int v4 = g41237C(i->inputs,
+                                 i->weights + i->stride * i->idx[k],
+                                 i->count);
+                int v5 = g4121E7(v4 >> 8);
+                i->out[k] = v5;
+                pred_append(i->child, g_inv_sig[v5]);
+            }
         }
         i = i->child;
     }
@@ -382,7 +469,7 @@ PWCM_INLINE void g412450(int count, const short *inputs, short *weights, int del
 {
     int n = (count + 7) & ~7;
     int k = 0;
-#if defined(__SSE2__)
+#if defined(PWCM_SSE2)
     {
         __m128i vd = _mm_set1_epi16((short)delta);
         __m128i one = _mm_set1_epi16(1);
@@ -483,6 +570,7 @@ static void g41275E(CtxBase *o, u8 *modelraw)
     o->rec = NULL;
     o->f0 = -1;
     o->f4 = 1;
+    o->trans = pwcm_byte970;
     o->cmflag = 0;
 }
 
@@ -493,6 +581,7 @@ static void g412D5D(Coder2 *o, u8 *modelraw)
     o->b.rec = NULL;
     o->b.f0 = -1;
     o->b.f4 = 1;
+    o->b.trans = pwcm_byte970;
     o->b.cmflag = 0;
 }
 
@@ -790,9 +879,11 @@ PWCM_INLINE void g412787(ContextMap *o, int a2, Predictor *pr, int a4)
         int v5 = g_word7[(u8)v4[a2]];
         int v6 = (*v4 & 0xF) + 16;
         int v14 = a4 & 3;
-        if ((v6 >> (4 - v14)) == a2)
-            v5 += (((u8)*v4 >> 4) + 1) *
-                  (16 * (((2 * v6) >> (3 - v14)) & 2) - 16);
+        {
+            int hit_ = ((v6 >> (4 - v14)) == a2);
+            v5 += hit_ * ((((u8)*v4 >> 4) + 1) *
+                  (16 * (((2 * v6) >> (3 - v14)) & 2) - 16));
+        }
         pred_append(pr, (short)v5);
     }
 }
@@ -801,22 +892,23 @@ PWCM_INLINE void g4127FF(ContextMap *o, Predictor *pr, int a3, int a4)
 {
     u8 *v5 = o->b.rec;
     if (v5) {
-        int v6 = g_word5[(u8)v5[a3]];
-        int v7 = g_inv_sig[v6];
-        int v8 = (*v5 & 0xF) + 16;
-        int v14 = a4 & 3;
-        int v10, v11;
-        if ((v8 >> (4 - v14)) == a3)
-            v7 += (((u8)*v5 >> 4) + 1) *
-                  (16 * (((2 * v8) >> (3 - v14)) & 2) - 16);
-        pred_append(pr, (short)v7);
+        int v6, v7, v8, v14, v10, v11;
+        u8 sb = v5[a3];
+        v6 = g_word5[sb];
+        v7 = g_word5_inv[sb];
+        v8 = (*v5 & 0xF) + 16;
+        v14 = a4 & 3;
+        {
+            int hit_ = ((v8 >> (4 - v14)) == a3);
+            v7 += hit_ * ((((u8)*v5 >> 4) + 1) *
+                  (16 * (((2 * v8) >> (3 - v14)) & 2) - 16));
+        }
         v10 = o->b.f0;
         v11 = (v6 - 2048) >> 2;
         if (v10 > 0) v11 >>= v10;
-        pred_append(pr, (short)v11);
+        pred_append2(pr, v7, v11);
     } else {
-        pred_append(pr, 0);
-        pred_append(pr, 0);
+        pred_append2(pr, 0, 0);
     }
 }
 
@@ -824,25 +916,23 @@ PWCM_INLINE void g4128A1(ContextMap *o, Predictor *pr, int a3, int a4)
 {
     u8 *v4 = o->b.rec;
     if (v4) {
-        u8 *v13 = v4 + a3;
         int v5 = (int)*v4;
-        int v6 = (int)o->b.probs[v4[a3]] >> 3;
+        u8 sb = v4[a3];
+        int v6 = (int)o->b.probs[sb] >> 3;
         int v14 = g_inv_sig[v6];
         int v15 = a4 & 3;
         int v8;
-        if ((((v5 & 0xF) + 16) >> (4 - v15)) == a3)
-            v14 += ((v5 >> 4) + 1) *
-                   (16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - v15)) & 2) - 16);
-        pred_append(pr, (short)v14);
+        {
+            int hit_ = ((((v5 & 0xF) + 16) >> (4 - v15)) == a3);
+            v14 += hit_ * (((v5 >> 4) + 1) *
+                   (16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - v15)) & 2) - 16));
+        }
         v8 = (v6 - 2048) >> 2;
         if (o->b.f0 > 0) v8 >>= o->b.f0;
-        pred_append(pr, (short)v8);
-        pred_append(pr, (short)g_word7[*v13]);
+        pred_append3(pr, v14, v8, g_word7[sb]);
         o->b.cmflag = 1;
     } else {
-        pred_append(pr, 0);
-        pred_append(pr, 0);
-        pred_append(pr, 0);
+        pred_append3(pr, 0, 0, 0);
     }
 }
 
@@ -851,18 +941,18 @@ PWCM_INLINE void g41296E(ContextMap *o, Predictor *pr, int a3, int a4)
     u8 *v4 = o->b.rec;
     if (v4) {
         int v5 = (int)*v4;
-        u8 *v6 = v4 + a3;
-        int v10 = g_inv_sig[(int)o->b.probs[v4[a3]] >> 3];
+        u8 sb = v4[a3];
+        int v10 = g_inv_sig[(int)o->b.probs[sb] >> 3];
         int v11 = a4 & 3;
-        if ((((v5 & 0xF) + 16) >> (4 - v11)) == a3)
-            v10 += ((v5 >> 4) + 1) *
-                   (16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - v11)) & 2) - 16);
-        pred_append(pr, (short)v10);
-        pred_append(pr, (short)g_word7[*v6]);
+        {
+            int hit_ = ((((v5 & 0xF) + 16) >> (4 - v11)) == a3);
+            v10 += hit_ * (((v5 >> 4) + 1) *
+                   (16 * (((2 * ((v5 & 0xF) + 16)) >> (3 - v11)) & 2) - 16));
+        }
+        pred_append2(pr, v10, g_word7[sb]);
         o->b.cmflag = 1;
     } else {
-        pred_append(pr, 0);
-        pred_append(pr, 0);
+        pred_append2(pr, 0, 0);
     }
 }
 
@@ -870,13 +960,12 @@ PWCM_INLINE void g412D80(Predictor *pr, int a2, Coder2 *o)
 {
     u8 *v3 = o->b.rec;
     if (v3) {
-        int v5 = g_inv_sig[g_state_probs[v3[a2]]];
+        u8 sb = v3[a2];
+        int v5 = g_inv_sig[g_state_probs[sb]];
         if (o->b.f0 > 1) v5 >>= 1;
-        pred_append(pr, (short)v5);
-        pred_append(pr, (short)g_inv_sig[o->b.probs[v3[a2]]]);
+        pred_append2(pr, v5, g_inv_sig[o->b.probs[sb]]);
     } else {
-        pred_append(pr, 0);
-        pred_append(pr, 0);
+        pred_append2(pr, 0, 0);
     }
 }
 
@@ -894,20 +983,11 @@ PWCM_INLINE void g412A19(CtxBase *o, int a2, int a3)
             o->cmflag = 0;
         }
         st = v3[a2];
-        if (o->f0 > 1) {
-            v3[a2] = g_trans2[2 * (int)st + v4];
-        } else {
-            v3[a2] = pwcm_byte970[2 * (int)st + v4];
-        }
+        v3[a2] = o->trans[2 * (int)st + v4];
         if (a2 & 8) {
             int v8 = v4 | (2 * a2);
-            u8 old = v3[0];
             o->f4 = v8;
-            if ((((u8)v8 ^ old) & 0xF) != 0) {
-                v3[0] = (u8)(v8 & 0xF);
-            } else if (old < 0xF0) {
-                v3[0] = (u8)(old + 16);
-            }
+            v3[0] = g_mask_next[((v8 & 0xF) << 8) | v3[0]];
         }
     } else if (a2 & 8) {
         o->f4 = a3 | (2 * a2);
@@ -934,25 +1014,32 @@ PWCM_INLINE void ctx_lookup(CtxBase *b, HashTable *ht, int *p_off,
                        int *p_key1, int *p_key2, int a2, int a3)
 {
     int v4, v5, v6;
+    int stride = ht->stride;
     u8 *B;
     *p_key1 = a2;
     *p_key2 = a3;
     v4 = a2 & ht->mask;
     v5 = ht->n;
     if (v4 >= v5) v4 -= v5;
-    v6 = (ht->flag ? 20 : 80) * v4;
+    v6 = stride * v4;
     *p_off = v6;
     B = ht->buf + v6;
     if (!ht->flag) {
         b->rec = B + 16;
-        if (*(int *)B == a3) { b->f0 = 0; return; }
-        if (*(int *)(B + 4) == a3) { b->f0 = 1; b->rec = B + 32; }
-        else if (*(int *)(B + 8) == a3) { b->f0 = 2; b->rec = B + 48; }
-        else if (*(int *)(B + 12) == a3) { b->f0 = 3; b->rec = B + 64; }
-        else b->rec = NULL;
+        if (*(int *)B == a3) { b->f0 = 0; b->trans = pwcm_byte970; return; }
+        if (*(int *)(B + 4) == a3) {
+            b->f0 = 1; b->trans = pwcm_byte970; b->rec = B + 32;
+        } else if (*(int *)(B + 8) == a3) {
+            b->f0 = 2; b->trans = g_trans2; b->rec = B + 48;
+        } else if (*(int *)(B + 12) == a3) {
+            b->f0 = 3; b->trans = g_trans2; b->rec = B + 64;
+        } else {
+            b->rec = NULL;
+        }
         return;
     }
     b->rec = NULL;
+    b->trans = (b->f0 > 1) ? g_trans2 : pwcm_byte970;
     if (*(int *)B == a3) b->rec = B + 4;
 }
 
@@ -969,17 +1056,36 @@ PWCM_INLINE void coder_lookup(Coder2 *o, int a2, int a3)
 PWCM_INLINE void ctx_rotate(CtxBase *b, HashTable *ht, int off, int key2)
 {
     u8 *B = ht->buf + off;
-    u8 save[16];
+    u32 *P = (u32 *)(void *)B;
     int f0 = b->f0;
-    int i;
-    if (f0 >= 1 && f0 <= 3) {
-        memcpy(save, B + 16 + 16 * f0, 16);
-        for (i = f0; i > 0; i--) {
-            memcpy(B + 16 + 16 * i, B + 16 + 16 * (i - 1), 16);
-            *(int *)(B + 4 * i) = *(int *)(B + 4 * (i - 1));
-        }
-        memcpy(B + 16, save, 16);
-        *(int *)B = key2;
+    if (f0 == 0) {
+        return;
+    }
+    if (f0 == 1) {
+        u32 a0 = P[4], a1 = P[5], a2 = P[6], a3 = P[7];
+        P[4] = P[8]; P[5] = P[9]; P[6] = P[10]; P[7] = P[11];
+        P[8] = a0; P[9] = a1; P[10] = a2; P[11] = a3;
+        P[1] = P[0];
+        P[0] = (u32)key2;
+        return;
+    }
+    if (f0 == 2) {
+        u32 a0 = P[8], a1 = P[9], a2 = P[10], a3 = P[11];
+        P[8] = P[4]; P[9] = P[5]; P[10] = P[6]; P[11] = P[7];
+        P[4] = P[12]; P[5] = P[13]; P[6] = P[14]; P[7] = P[15];
+        P[12] = a0; P[13] = a1; P[14] = a2; P[15] = a3;
+        P[2] = P[1]; P[1] = P[0];
+        P[0] = (u32)key2;
+        return;
+    }
+    if (f0 == 3) {
+        u32 a0 = P[12], a1 = P[13], a2 = P[14], a3 = P[15];
+        P[12] = P[8]; P[13] = P[9]; P[14] = P[10]; P[15] = P[11];
+        P[8] = P[4]; P[9] = P[5]; P[10] = P[6]; P[11] = P[7];
+        P[4] = P[16]; P[5] = P[17]; P[6] = P[18]; P[7] = P[19];
+        P[16] = a0; P[17] = a1; P[18] = a2; P[19] = a3;
+        P[3] = P[2]; P[2] = P[1]; P[1] = P[0];
+        P[0] = (u32)key2;
     }
 }
 
@@ -1010,6 +1116,7 @@ PWCM_INLINE void g412AC2(ContextMap *o, int a1, int a3, int a4)
                     *(int *)(B + 4 * v38) = *(int *)(B + 4 * (v38 - 1));
                 }
                 o->b.f0 = 1;
+                o->b.trans = pwcm_byte970;
             }
             memset(o->b.rec, 0, 16);
             *(int *)B = o->key2;
@@ -1063,6 +1170,7 @@ PWCM_INLINE void g412E29(Coder2 *o, int a2, int a3, int a4)
                     *(int *)(B + 4 * v36) = *(int *)(B + 4 * (v36 - 1));
                 }
                 o->b.f0 = 1;
+                o->b.trans = pwcm_byte970;
             }
             memset(o->b.rec, 0, 16);
             *(int *)B = o->key2;
@@ -2976,21 +3084,89 @@ LABEL_64:
 
 
 
-static void pwcm_update_group(Pwcm *p, u32 base, int count, int key, int bit, int bitpos)
+#define PWCM_UPD_TRANS(o, rec, key, bit) do { \
+    u8 st_ = (rec)[key]; \
+    (rec)[key] = (o)->trans[2 * (int)st_ + (bit)]; \
+} while (0)
+
+PWCM_INLINE void pwcm_upd_nocm_nomask(CtxBase *o, int key, int bit)
 {
-    int i;
-    if ((bitpos & 3) == 3) {
-        for (i = 0; i < count; i++)
-            g412AC2((ContextMap *)MPTR(p, base + 4u * (u32)i), key, bit, bitpos);
+    u8 *rec = o->rec;
+    if (rec) PWCM_UPD_TRANS(o, rec, key, bit);
+}
+
+PWCM_INLINE void pwcm_upd_nocm_mask(CtxBase *o, int key, int bit)
+{
+    u8 *rec = o->rec;
+    if (rec) {
+        int v8;
+        PWCM_UPD_TRANS(o, rec, key, bit);
+        v8 = bit | (2 * key);
+        o->f4 = v8;
+        rec[0] = g_mask_next[((v8 & 0xF) << 8) | rec[0]];
     } else {
-        for (i = 0; i < count; i++) {
-            ContextMap *cm = (ContextMap *)MPTR(p, base + 4u * (u32)i);
-            g412A19(&cm->b, key, bit);
-        }
+        o->f4 = bit | (2 * key);
     }
 }
 
-static void pwcm_update_coders(Pwcm *p, u32 base, int count, int key, int bit, int bitpos)
+PWCM_INLINE void pwcm_upd_cm_nomask(CtxBase *o, int key, int bit)
+{
+    u8 *rec = o->rec;
+    if (rec) {
+        if (o->cmflag) {
+            short *v5 = &o->probs[rec[key]];
+            int old = (u16)*v5;
+            int d = (bit << 15) - old;
+            *v5 = (short)(old + (d >> 7));
+            o->cmflag = 0;
+        }
+        PWCM_UPD_TRANS(o, rec, key, bit);
+    }
+}
+
+PWCM_INLINE void pwcm_upd_cm_mask(CtxBase *o, int key, int bit)
+{
+    u8 *rec = o->rec;
+    if (rec) {
+        int v8;
+        if (o->cmflag) {
+            short *v5 = &o->probs[rec[key]];
+            int oldp = (u16)*v5;
+            int d = (bit << 15) - oldp;
+            *v5 = (short)(oldp + (d >> 7));
+            o->cmflag = 0;
+        }
+        PWCM_UPD_TRANS(o, rec, key, bit);
+        v8 = bit | (2 * key);
+        o->f4 = v8;
+        rec[0] = g_mask_next[((v8 & 0xF) << 8) | rec[0]];
+    } else {
+        o->f4 = bit | (2 * key);
+    }
+}
+
+PWCM_INLINE void pwcm_update_group(Pwcm *p, u32 base, int count, int key, int bit,
+                                   int bitpos, int cm_from)
+{
+    int i;
+    void **ptrs = p->mpool + (base >> 2);
+    if ((bitpos & 3) == 3) {
+        for (i = 0; i < count; i++)
+            g412AC2((ContextMap *)ptrs[i], key, bit, bitpos);
+    } else if (key & 8) {
+        for (i = 0; i < cm_from; i++)
+            pwcm_upd_nocm_mask(&((ContextMap *)ptrs[i])->b, key, bit);
+        for (; i < count; i++)
+            pwcm_upd_cm_mask(&((ContextMap *)ptrs[i])->b, key, bit);
+    } else {
+        for (i = 0; i < cm_from; i++)
+            pwcm_upd_nocm_nomask(&((ContextMap *)ptrs[i])->b, key, bit);
+        for (; i < count; i++)
+            pwcm_upd_cm_nomask(&((ContextMap *)ptrs[i])->b, key, bit);
+    }
+}
+
+PWCM_INLINE void pwcm_update_coders(Pwcm *p, u32 base, int count, int key, int bit, int bitpos)
 {
     int i;
     if ((bitpos & 3) == 3) {
@@ -3116,21 +3292,31 @@ static int g4185E0(Pwcm *p, int a2)
   if ( *(int *)(a1 + 32796) > 0 )
   {
     pwcm_update_group(p, 32848u, (int)*(u32 *)(a1 + 32796),
-                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776), 0);
   }
-  g412A19(&((ContextMap *)MPTR(p, 33476))->b, (int)*(u32 *)(a1 + 32780), a2);
-  g412A19(&((ContextMap *)MPTR(p, 33472))->b, (int)*(u32 *)(a1 + 32780), a2);
+  {
+    int key_ = (int)*(u32 *)(a1 + 32780);
+    ContextMap *cm_ = (ContextMap *)MPTR(p, 33476);
+    if (key_ & 8) pwcm_upd_cm_mask(&cm_->b, key_, a2);
+    else pwcm_upd_cm_nomask(&cm_->b, key_, a2);
+    cm_ = (ContextMap *)MPTR(p, 33472);
+    if (key_ & 8) pwcm_upd_cm_mask(&cm_->b, key_, a2);
+    else pwcm_upd_cm_nomask(&cm_->b, key_, a2);
+  }
   v36 = 0;
   if ( *(int *)(a1 + 33104) > 0 )
   {
     pwcm_update_group(p, 33108u, (int)*(u32 *)(a1 + 33104),
-                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776),
+                      (int)*(u32 *)(a1 + 33104));
   }
   v36 = 0;
   if ( *(int *)(a1 + 33236) > 0 )
   {
-    pwcm_update_group(p, 33240u, (int)*(u32 *)(a1 + 33236),
-                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
+    int cnt_ = (int)*(u32 *)(a1 + 33236);
+    pwcm_update_group(p, 33240u, cnt_,
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776),
+                      cnt_ < 17 ? cnt_ : 17);
   }
   v36 = 0;
   if ( *(int *)(a1 + 33436) > 0 )
@@ -3142,7 +3328,8 @@ static int g4185E0(Pwcm *p, int a2)
   if ( *(int *)(a1 + 33368) > 0 )
   {
     pwcm_update_group(p, 33372u, (int)*(u32 *)(a1 + 33368),
-                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776));
+                      (int)*(u32 *)(a1 + 32780), a2, (int)*(u32 *)(a1 + 32776),
+                      (int)*(u32 *)(a1 + 33368));
   }
   v27 = (u16 *)(a1 + 2 * mul[*(u32 *)(a1 + 53320)] + 50630);
   *v27 += ((a2 << 15) - (u16)*v27) >> 7;

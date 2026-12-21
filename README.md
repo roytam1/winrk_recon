@@ -172,7 +172,9 @@ Modern method-14 creation (`-m 14`/`ppmd` without `--legacy`) accepts:
 - `--charset <ranges>` (alias `--legacy-charset`): custom charset ranges,
   using the matching outer-type `.rkdict` dictionary;
 - `--ppmd-memory <1..1024>`: model memory in MiB (default `20`);
-- `--ppmd-order <1..16>`: model order (default `12`);
+- `--ppmd-order <1..16>`: model order (default `12`; when no profile and no
+  explicit order are given, rkarc tries orders 5, 8, 12 and 16 and keeps the
+  smallest PPMdJ stream);
 - `--side-channel` (aliases `--text-side-channel`, `--formatting`): use the
   complex formatting branch (`flags` bit 0) and create its side-channel
   streams (including adaptive long-line arithmetic decisions and non-empty

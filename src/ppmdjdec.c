@@ -437,6 +437,14 @@ static void model_start(Ppm *s)
     }
 }
 
+/* 20628 allocation-failure path (M[4516] is always zero here) */
+static void model_restart(Ppm *s)
+{
+    model_start(s);
+    s->M[1315] = 0xFF;
+    s->M[1314] = 0;
+}
+
 /* 2024C: returns M offset of 4-byte prob slot */
 static u32 prob_slot(Ppm *s, u32 ctx)
 {
@@ -739,14 +747,14 @@ static u32 update_symbol(Ppm *s, u32 ctx)
                 }
             }
             /* Deterministic model restart fallback on allocation failure. */
-            do { model_start(s); s->cur = 0; return 0u; } while (0);
+            do { model_restart(s); s->cur = 0; return 0u; } while (0);
         }
         AT(s, s->p184)[0] = (u8)v6;
         {
             u32 v27 = s->p184 + 1;
             u32 v28 = v27; /* offset; original = ptr - base +1 */
             s->p184 = v27;
-            if (v27 >= s->p188) do { model_start(s); s->cur = 0; return 0u; } while (0);
+            if (v27 >= s->p188) do { model_restart(s); s->cur = 0; return 0u; } while (0);
             if (v7) {
                 if (v7 >= s->p188) goto LABEL21;
                 result = ctx_create(s, 0, result, ctx);
@@ -772,14 +780,14 @@ LABEL21:
                             if (v32) {
                                 if (v32 & 1) {
                                     u32 v33 = extend_context(s, r32(AT(s, v19) + 4), (v32 + 1) >> 1);
-                                    if (!v33) do { model_start(s); s->cur = 0; return 0u; } while (0);
+                                    if (!v33) do { model_restart(s); s->cur = 0; return 0u; } while (0);
                                     w32(AT(s, v19) + 4, v33);
                                 }
                                 v35 = (u32)r16(AT(s, v19) + 2) + ((u32)m[776 + v30] >> 3);
                             } else {
                                 u32 v36 = alloc_large(s, 1);
                                 u32 v37, v38, v39;
-                                if (!v36) do { model_start(s); s->cur = 0; return 0u; } while (0);
+                                if (!v36) do { model_restart(s); s->cur = 0; return 0u; } while (0);
                                 v37 = r32(AT(s, v19) + 4);
                                 w16(AT(s, v36), r16(AT(s, v19) + 2));
                                 w32(AT(s, v36) + 2, v37);
@@ -830,7 +838,7 @@ LABEL21:
                     return result;
                 }
             }
-            do { model_start(s); s->cur = 0; return 0u; } while (0);
+            do { model_restart(s); s->cur = 0; return 0u; } while (0);
         }
     }
 }
@@ -921,14 +929,13 @@ static void rescale_ctx(Ppm *s, u32 ctx)
         u32 rec0off = r32(pctx + 4);
         u32 freq0cur = (u32)AT(s, rec0off)[1];
         u32 totalcur = (u32)r16(pctx + 2);
-        i32 den = (i32)v32 - (i32)v34 - (i32)v29;
+        u32 den = v32 - v34 - v29;
         u32 v22 = 2;
         if (den != 0) {
-            i32 num = (i32)v29 * (i32)totalcur
-                    - ((i32)v32 - (i32)v34) * (i32)freq0cur
-                    + (i32)v32 - (i32)v34 - (i32)v29 - 1;
-            if (num > 0 && den > 0) v22 = (u32)num / (u32)den;
-            else if (num < 0 && den < 0) v22 = (u32)num / (u32)den;
+            u32 num = v29 * totalcur
+                    - (v32 - v34) * freq0cur
+                    + v32 - v34 - v29 - 1u;
+            v22 = num / den;
         }
         v21 = 2;
         if (v22 >= 2u) {
